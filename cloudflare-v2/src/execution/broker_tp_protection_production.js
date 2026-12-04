@@ -3,6 +3,7 @@ import { createV1SimulationDependencies } from '../pipeline/v1_simulation_deps.j
 import { orchestrateTradingEventSimulation } from '../pipeline/v1_orchestrator.js';
 import { runV1ProductionExecutionStage } from '../pipeline/v1_execution_stage.js';
 import { createBrokerTpProtectionRuntime } from './broker_tp_protection_runtime.js';
+import { createBrokerObservationBatcher } from './broker_observation_batcher.js';
 import { createProductionExecutionDependencies } from './production_execution_deps_unified.js';
 
 function text(value) { return String(value ?? '').trim(); }
@@ -25,25 +26,44 @@ async function stableProtectionEventKey(candidate, protection) {
   return `broker-protection:${candidate.tradeAccountId}:${candidate.brokerPositionId}:${hash}`;
 }
 
-async function applyBrokerObservation(env, { candidate, status, reason, dealIds, snapshotFingerprint = null, stopLoss, takeProfit, nowMs }) {
+function observationPayload({ status, reason, dealIds, snapshotFingerprint = null, stopLoss, takeProfit, nowMs }) {
+  return { observedAt: Number(nowMs), status, sourceVersion: text(reason) || null, snapshotFingerprint: text(snapshotFingerprint) || null,
+    ...(stopLoss !== undefined ? { stopLoss } : {}),
+    ...(takeProfit !== undefined ? { takeProfit } : {}),
+    dealIds: Array.isArray(dealIds) ? dealIds.map(String) : [] };
+}
+
+async function sendObservationRequest(env, workspaceId, path, payload) {
   const token = text(env.TRADE_STATE_INTERNAL_TOKEN);
   const namespace = env.TRADE_STATE_NAMESPACE;
   if (!token || !namespace?.idFromName || !namespace?.get) throw new Error('TRADE_STATE_UNAVAILABLE');
-  const stub = namespace.get(namespace.idFromName(candidate.workspaceId));
-  const response = await stub.fetch(
-    `https://trade-state.internal/groups/${encodeURIComponent(candidate.groupId)}/legs/${encodeURIComponent(candidate.legId)}/broker-observation`,
-    {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-mkety-internal-token': token, 'x-mkety-workspace-id': candidate.workspaceId },
-        body: JSON.stringify({ observedAt: Number(nowMs), status, sourceVersion: text(reason) || null, snapshotFingerprint: text(snapshotFingerprint) || null,
-        ...(stopLoss !== undefined ? { stopLoss } : {}),
-        ...(takeProfit !== undefined ? { takeProfit } : {}),
-        dealIds: Array.isArray(dealIds) ? dealIds.map(String) : [] }),
-    },
-  );
+  const stub = namespace.get(namespace.idFromName(workspaceId));
+  const response = await stub.fetch(`https://trade-state.internal${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-mkety-internal-token': token, 'x-mkety-workspace-id': workspaceId },
+    body: JSON.stringify(payload),
+  });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(`TRADE_STATE_${response.status}`);
   return result;
+}
+
+async function applyBrokerObservation(env, input) {
+  const { candidate } = input;
+  return sendObservationRequest(env, candidate.workspaceId,
+    `/groups/${encodeURIComponent(candidate.groupId)}/legs/${encodeURIComponent(candidate.legId)}/broker-observation`,
+    observationPayload(input));
+}
+
+async function applyBrokerObservationBatch(env, workspaceId, inputs) {
+  const items = inputs.map(input => {
+    const candidate = input.candidate;
+    if (candidate.workspaceId !== workspaceId) throw new Error('BROKER_OBSERVATION_WORKSPACE_MISMATCH');
+    return { groupId: candidate.groupId, legId: candidate.legId, tradeAccountId: candidate.tradeAccountId,
+      brokerPositionId: candidate.brokerPositionId, observation: observationPayload(input) };
+  });
+  const result = await sendObservationRequest(env, workspaceId, '/broker-observations/batch', { items });
+  return result.results;
 }
 
 export function createProductionBrokerTpProtectionRuntime({
@@ -204,6 +224,12 @@ export function createProductionBrokerTpProtectionRuntime({
 
     const depsByWorkspace = new Map();
     const accountLoadById = new Map();
+    const recordObservation = env.BROKER_OBSERVATION_BATCH_ENABLED === 'true'
+      ? createBrokerObservationBatcher({
+        sendSingle: input => applyBrokerObservation(env, input),
+        sendBatch: (workspaceId, inputs) => applyBrokerObservationBatch(env, workspaceId, inputs),
+      })
+      : input => applyBrokerObservation(env, input);
     const runtime = createBrokerTpProtectionRuntime({
       loadCandidates: async ({ limit, pageSeed, observationDueBefore }) => persistenceRuntime
         ? persistenceRuntime.tradeState.listBrokerTpProtectionCandidates({ pageSize: limit, pageSeed, observationDueBefore })
@@ -217,7 +243,7 @@ export function createProductionBrokerTpProtectionRuntime({
         return accountLoadById.get(key);
       },
       loadSourceEvent,
-      recordObservation: (input) => applyBrokerObservation(env, input),
+      recordObservation,
       recordActivityEvent,
       readPositionCloseStatus: async ({ account, candidate, nowMs }) => {
         const workspaceDeps = depsByWorkspace.get(candidate.workspaceId);
