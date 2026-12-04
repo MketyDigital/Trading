@@ -130,7 +130,8 @@ export class TradeStateNode {
     if (method === 'POST' && activityRepairMatch) {
       if (!headerWorkspaceId) return json({ error: 'workspace header required' }, 400);
       if (!storageRuntimeEnabled(this.env) || this.env.BROKER_ACTIVITY_RECONCILIATION_MODE !== 'maintenance'
-        || this.env.BROKER_ACTIVITY_RECONCILIATION_DRAINED !== 'true') return json({ error: 'maintenance reconciliation disabled' }, 403);
+        || this.env.BROKER_ACTIVITY_RECONCILIATION_DRAINED !== 'true'
+        || this.env.BROKER_ACTIVITY_RECONCILIATION_APPLY !== 'true') return json({ error: 'maintenance reconciliation disabled' }, 403);
       const payload = await body(request);
       if (!payload?.tradeAccountId || !payload?.brokerPositionId || !payload?.snapshot) return json({ error: 'closure evidence required' }, 400);
       const groupId = decodeURIComponent(activityRepairMatch[1]);
