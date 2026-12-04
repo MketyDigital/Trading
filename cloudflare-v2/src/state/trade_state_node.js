@@ -124,6 +124,25 @@ export class TradeStateNode {
     }
 
     const { store } = this.runtimeForWorkspace(headerWorkspaceId);
+    const activityRepairMatch = path.match(/^\/groups\/([^/]+)\/legs\/([^/]+)\/reconcile-broker-activity$/);
+    if (method === 'POST' && activityRepairMatch) {
+      if (!headerWorkspaceId) return json({ error: 'workspace header required' }, 400);
+      if (!storageRuntimeEnabled(this.env) || this.env.BROKER_ACTIVITY_RECONCILIATION_MODE !== 'maintenance'
+        || this.env.BROKER_ACTIVITY_RECONCILIATION_DRAINED !== 'true') return json({ error: 'maintenance reconciliation disabled' }, 403);
+      const payload = await body(request);
+      if (!payload?.tradeAccountId || !payload?.brokerPositionId || !payload?.snapshot) return json({ error: 'closure evidence required' }, 400);
+      const groupId = decodeURIComponent(activityRepairMatch[1]);
+      const legId = decodeURIComponent(activityRepairMatch[2]);
+      const eligibility = await withTradingPersistence(this.env, 'checkBrokerActivityRepairEligibility',
+        headerWorkspaceId, groupId, legId, payload.tradeAccountId, payload.brokerPositionId);
+      if (!eligibility?.eligible) return json({ outcome: 'BLOCKED', reason: eligibility?.reason || 'REPAIR_ELIGIBILITY_UNAVAILABLE' });
+      const result = await store.reconcileConfirmedBrokerClosure(groupId, legId, {
+        tradeAccountId: payload.tradeAccountId, brokerPositionId: payload.brokerPositionId,
+        observedAt: payload.observedAt, snapshot: payload.snapshot, allowPartial: true, useAuthoritativeState: true,
+      });
+      return json({ outcome: result.outcome });
+    }
+
     const pendingSnapshotMatch = path.match(/^\/groups\/([^/]+)\/legs\/([^/]+)\/pending-order-snapshot$/);
     if (method === 'POST' && pendingSnapshotMatch) {
       if (!headerWorkspaceId) return json({ error: 'workspace header required' }, 400);
