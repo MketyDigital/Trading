@@ -234,6 +234,8 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
         AND (status IN ('PENDING','RETRYABLE','UNCERTAIN','RUNNING','PROCESSING','IN_FLIGHT') OR failure_class='STATE_BINDING_PENDING')
         AND (${groupExpr}=${groupId} OR (COALESCE(${groupExpr},'')='' AND
           ((lease_expires_at IS NOT NULL AND ${timeExpr('lease_expires_at')}>=${timeParam(nowIso)})
+            OR status='RETRYABLE' OR (status='PENDING' AND lease_expires_at IS NOT NULL)
+            OR status IN ('RUNNING','PROCESSING','IN_FLIGHT','UNCERTAIN') OR failure_class='STATE_BINDING_PENDING'
             OR ${timeExpr('updated_at')}>${timeParam(snapshotIso)}))))`};
     })():null;
     const event = {
