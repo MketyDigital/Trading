@@ -191,7 +191,7 @@ export class TradeStateStore {
     return recovered;
   }
 
-  async putGroup(group, { expectedVersion = null, onlineRepair = null } = {}) {
+  async putGroup(group, { expectedVersion = null, onlineRepair = null, ownerRetirement = false } = {}) {
     if (!group?.id) throw new TypeError('group id is required');
     if (this.workspaceId && group?.workspaceId && String(group.workspaceId) !== this.workspaceId) {
       throw new Error('trade state store workspace mismatch');
@@ -217,7 +217,7 @@ export class TradeStateStore {
     const fingerprint = persistenceFingerprint(value);
     if (this.persistence && (expectedVersion !== null || this.persistedFingerprints.get(String(value.id)) !== fingerprint)) {
       try {
-        await this.persistence.saveGroup(value, { expectedVersion, onlineRepair });
+        await this.persistence.saveGroup(value, { expectedVersion, onlineRepair, ownerRetirement });
       } catch (error) {
         // If a prior DB commit survived but its DO cache update did not, a
         // terminal/version conflict is a signal to recover authoritative state,
@@ -339,6 +339,7 @@ export class TradeStateStore {
     if (!Number.isFinite(group.createdAt)||!Number.isFinite(group.updatedAt)||group.createdAt>snapshotAt||group.updatedAt>snapshotAt)
       return {outcome:'STALE',retired:0};
     const ids=new Set(protectedTickets.map(String));
+    if(ids.size!==6||[...ids].some(id=>!id.trim()||id.length>128))return {outcome:'BLOCKED',retired:0};
     const targets=new Map(manifest.map(item=>[String(item.legId),item]));
     if(targets.size!==manifest.length)return {outcome:'BLOCKED',retired:0};
     const ticketFields=['brokerPositionId','brokerOrderId','originatingOrderId'];
@@ -360,7 +361,7 @@ export class TradeStateStore {
     if(retired!==targets.size)return {outcome:'STALE',retired:0};
     const status=aggregateGroupStatus(legs,group.status);
     try {
-      await this.putGroup({...group,legs,status,updatedAt:Date.now()},{expectedVersion:versioned.version});
+      await this.putGroup({...group,legs,status,updatedAt:Date.now()},{expectedVersion:versioned.version,ownerRetirement:true});
       return {outcome:'APPLIED',retired};
     } catch(error) {
       if(['TRADE_STATE_REPAIR_VERSION_CONFLICT','RECONCILED_TERMINAL_LEG_CONFLICT'].includes(error?.message))return {outcome:'STALE',retired:0};
@@ -468,7 +469,8 @@ export class TradeStateStore {
     if (observedIndex < 0) return { outcome: 'NOT_FOUND', group };
     const observedLeg = group.legs[observedIndex];
     if (ownerRetired(observedLeg)) return { outcome:'UNCHANGED',group };
-    if (group.legs.some(l=>ownerRetired(l)&&String(l.originatingOrderId??l.brokerOrderId??'')===String(brokerOrderId??''))) return {outcome:'UNCHANGED',group};
+    if (group.legs.some(l=>ownerRetired(l)&&String(l.originatingOrderId??l.brokerOrderId??'')===String(brokerOrderId??''))
+      && !group.legs.some(l=>ACTIVE_STATUSES.has(l.status)&&String(l.originatingOrderId??l.brokerOrderId??'')===String(brokerOrderId??''))) return {outcome:'UNCHANGED',group};
     const rootLegId = String(observedLeg.parentLegId || logicalLegId);
     const parentIndex = (group.legs || []).findIndex((leg) => String(leg.legId) === rootLegId);
     const parent = parentIndex >= 0 ? group.legs[parentIndex] : observedLeg;

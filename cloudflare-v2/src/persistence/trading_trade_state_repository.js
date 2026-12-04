@@ -109,7 +109,7 @@ async function assertPostgresTerminalGuard(query, groupId, legs) {
   const stamp = v => v == null ? null : new Date(v).getTime();
   for (const old of result.rows || []) {
     const leg = legs.find(item => String(item.runtime_leg_id) === String(old.runtime_leg_id));
-    if (!leg || leg.status !== (old.status??'CLOSED') || leg.last_broker_status !== (old.last_broker_status??'CLOSURE_RECONCILED')
+    if (!leg || leg.status !== (old.status??'CLOSED') || (leg.last_broker_status??null) !== (Object.hasOwn(old,'last_broker_status')?old.last_broker_status:'CLOSURE_RECONCILED')
       || (leg.failure_code??null)!==(old.failure_code??null)
       || String(leg.broker_order_id??'')!==String(old.broker_order_id??'')
       || String(leg.originating_order_id??'')!==String(old.originating_order_id??'')
@@ -201,7 +201,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
   if (!authority || !['d1', 'postgres'].includes(authority.kind)) throw new TypeError('Resolved D1 or PostgreSQL authority is required');
   if (authority.kind === 'postgres' && !postgresDatabase) throw new TypeError('Connected PostgreSQL database is required');
 
-  async function saveGroup(group, { expectedVersion = null, onlineRepair = null } = {}) {
+  async function saveGroup(group, { expectedVersion = null, onlineRepair = null, ownerRetirement = false } = {}) {
     if (expectedVersion !== null && (typeof expectedVersion !== 'string' || !expectedVersion || expectedVersion.length > 250000)) throw new Error('INVALID_TRADE_STATE_REPAIR_VERSION');
     const rows = groupToPersistenceRows(group);
     const onlineGuard = onlineRepair ? onlineClosureGuard(authority.kind==='d1',group.workspaceId,group.id,
@@ -210,6 +210,16 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
       && l.broker_position_id===String(onlineRepair.brokerPositionId) && l.status==='CLOSED' && l.last_broker_status==='CLOSURE_RECONCILED'))) {
       throw new Error('ONLINE_CLOSURE_NOT_ELIGIBLE');
     }
+    // An owner retirement must not race a broker delivery that is still
+    // in flight, retryable or awaiting state binding. Existing terminal
+    // delivery history is not altered.
+    if(ownerRetirement && expectedVersion===null)throw Error('OWNER_RETIREMENT_VERSION_REQUIRED');
+    const retirementGuard = ownerRetirement ? {
+      sql: authority.kind==='d1'
+        ? `NOT EXISTS(SELECT 1 FROM destination_deliveries WHERE workspace_id=? AND destination_type IN ('mt5','ctrader') AND (destination_ref IS NULL OR destination_ref IN (?,?)) AND (status IN ('PENDING','RETRYABLE','UNCERTAIN','RUNNING','PROCESSING','IN_FLIGHT') OR failure_class='STATE_BINDING_PENDING'))`
+        : `NOT EXISTS(SELECT 1 FROM trading_storage.destination_deliveries WHERE workspace_id=$1 AND destination_type IN ('mt5','ctrader') AND (destination_ref IS NULL OR destination_ref IN ($2,$3)) AND (status IN ('PENDING','RETRYABLE','UNCERTAIN','RUNNING','PROCESSING','IN_FLIGHT') OR failure_class='STATE_BINDING_PENDING'))`,
+      values:[String(group.workspaceId),String(group.tradeAccountId),'trade-account:'+String(group.tradeAccountId)]
+    }:null;
     const event = {
       authorityEpoch: authority.authorityEpoch,
       direction: authority.kind === 'd1' ? 'd1_to_postgres' : 'postgres_to_d1',
@@ -237,9 +247,9 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
       ))];
       const versionCheck = expectedVersion === null ? '' : ` AND EXISTS(SELECT 1 FROM position_groups g WHERE g.workspace_id=? AND g.runtime_group_id=? AND ${d1RepairVersionSql}=?)`;
       const versionValues = expectedVersion === null ? [] : [rows.group.workspace_id,rows.group.runtime_group_id,expectedVersion];
-      const guardSql = `${authoritySql} AND (${terminalGuard.sql})${versionCheck}${onlineGuard ? ` AND (${onlineGuard.sql})` : ''}`;
+      const guardSql = `${authoritySql} AND (${terminalGuard.sql})${versionCheck}${onlineGuard ? ` AND (${onlineGuard.sql})` : ''}${retirementGuard ? ` AND (${retirementGuard.sql})` : ''}`;
       const journal = prepareD1ReplicationAppendStatements(authority.binding, event, {
-        now: () => now(), guardSql, guardValues: [authority.authorityEpoch, ...terminalGuard.values, ...versionValues, ...(onlineGuard?.values || [])],
+        now: () => now(), guardSql, guardValues: [authority.authorityEpoch, ...terminalGuard.values, ...versionValues, ...(onlineGuard?.values || []),...(retirementGuard?.values || [])],
       });
       const results = await authority.binding.batch(claimGuard ? [...journal.statements,...statements] : [...statements,...journal.statements]);
       if (claimGuard && Number(results?.[1]?.meta?.changes || 0) !== 1) {
@@ -264,6 +274,10 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
           const currentLegs = (await query(`SELECT to_jsonb(l) AS raw_leg FROM trading_storage.position_legs l
             WHERE position_group_id=$1 ORDER BY id FOR UPDATE`,[current.id])).rows?.map(r=>r.raw_leg) || [];
           if (pgRepairVersion(current,currentLegs) !== expectedVersion) throw new Error('TRADE_STATE_REPAIR_VERSION_CONFLICT');
+        }
+        if(retirementGuard){
+          const ok=(await query(`SELECT (${retirementGuard.sql}) AS eligible`,retirementGuard.values)).rows?.[0];
+          if(ok?.eligible!==true)throw Error('TRADE_STATE_REPAIR_VERSION_CONFLICT');
         }
         if (onlineGuard) {
           // Lock the account during the conditional repair. Follower links and
