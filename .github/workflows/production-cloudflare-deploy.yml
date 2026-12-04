@@ -481,3 +481,24 @@ jobs:
           MKETY_HISTORY_ADMIN_SECRET: ${{ secrets.MKETY_TRADING_ADMIN_SECRET }}
           MKETY_HISTORY_CONFIRM_STATE_ONLY: 'true'
         run: node cloudflare-v2/scripts/one_time_historical_closure_repair.mjs
+
+
+  historical-closure-diagnostic:
+    needs: deploy-paid-access-code-dashboard
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && contains(github.event.head_commit.message, '[state-only-history-diagnostic]') }}
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Diagnose broker verification without historical mutation
+        env:
+          MKETY_HISTORY_ADMIN_SECRET: ${{ secrets.MKETY_TRADING_ADMIN_SECRET }}
+          MKETY_HISTORY_DIAGNOSTIC_ONLY: 'true'
+        run: node cloudflare-v2/scripts/one_time_historical_closure_repair.mjs
