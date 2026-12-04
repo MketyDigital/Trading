@@ -15,3 +15,9 @@ test('private exact ticket match excludes six, cross-account collision and later
  assert.throws(()=>buildPlan(rows,plan),/PROTECTED_TICKET_NOT_UNIQUE/);
  assert.throws(()=>buildPlan(safe.filter(r=>r.rowId!=='r101'),plan),/PROTECTED_TICKET_NOT_UNIQUE/);
 });
+
+test('a previous retirement does not change the authorized account scope or count as active',async()=>{
+ const safe=rows.filter(r=>r.rowId!=='r400').map(r=>r.rowId==='r200'?{...r,status:'CANCELLED',previouslyRetired:1}:r);
+ const out=buildPlan(safe,plan);
+ assert.equal(out.counts.accounts,2);assert.equal(out.counts.records,7);assert.equal(out.counts.protected,6);assert.equal(out.counts.candidates,0);
+});

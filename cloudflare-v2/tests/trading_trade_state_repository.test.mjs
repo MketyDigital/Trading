@@ -587,9 +587,14 @@ test('owner retirement protects exact tickets, preserves broker evidence, pendin
  const payload={confirmStateOnly:true,tradeAccountId:group.tradeAccountId,snapshotAt:at+1,protectedTickets:['keep','keep-order','p3','p4','p5','p6'],manifest};
  const call=body=>node.fetch(new Request('https://internal/groups/'+encodeURIComponent(group.id)+'/owner-retire',{method:'POST',headers:{'content-type':'application/json','x-mkety-internal-token':'fixture','x-mkety-workspace-id':group.workspaceId},body:JSON.stringify(body)}));
  const before=setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n;
- setup.sqlite.exec("INSERT INTO destination_deliveries(id,workspace_id,destination_type,destination_ref,idempotency_key,status) VALUES ('busy','workspace-1','mt5','trade-account:account-1','busy','PENDING')");
+ setup.sqlite.prepare("INSERT INTO destination_deliveries(id,workspace_id,destination_type,destination_ref,idempotency_key,status,request_payload) VALUES ('busy','workspace-1','mt5','trade-account:account-1','busy','PENDING',?)").run(JSON.stringify({groupId:group.id}));
+ setup.sqlite.prepare("INSERT INTO destination_deliveries(id,workspace_id,destination_type,destination_ref,idempotency_key,status,request_payload) VALUES ('unrelated','workspace-1','mt5','trade-account:account-1','unrelated','PENDING',?)").run(JSON.stringify({groupId:'different-group'}));
  assert.equal((await (await call(payload)).json()).outcome,'STALE');
  setup.sqlite.exec("UPDATE destination_deliveries SET status='FAILED',failure_class='TERMINAL' WHERE id='busy'");
+ setup.sqlite.exec("INSERT INTO destination_deliveries(id,workspace_id,destination_type,destination_ref,idempotency_key,status,created_at,updated_at) VALUES ('old-unbound','workspace-1','mt5','trade-account:account-1','old-unbound','PENDING','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z')");
+ setup.sqlite.exec("INSERT INTO destination_deliveries(id,workspace_id,destination_type,destination_ref,idempotency_key,status,created_at,updated_at) VALUES ('unknown-retry','workspace-1','mt5','trade-account:account-1','unknown-retry','RETRYABLE','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z')");
+ assert.equal((await (await call(payload)).json()).reason,'VERSION_OR_DELIVERY_GUARD');
+ setup.sqlite.exec("UPDATE destination_deliveries SET status='FAILED',failure_class='TERMINAL' WHERE id='unknown-retry'");
  assert.equal((await (await call({...payload,manifest:[...manifest,original.legs[0]]})).json()).outcome,'STALE');
  assert.deepEqual(await (await call(payload)).json(),{outcome:'APPLIED',retired:2});
  const saved=await store.loadGroup(group.workspaceId,group.id);

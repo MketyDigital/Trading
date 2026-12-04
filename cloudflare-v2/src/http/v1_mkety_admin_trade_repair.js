@@ -67,7 +67,7 @@ export async function handleMketyAdminTradeRepairRequest(request, env = {}, {
       });
       if(!response.ok)throw Error('STATE_UNAVAILABLE');
       const result=await response.json();
-      return json({ok:true,outcome:result.outcome,retired:result.retired});
+      return json({ok:true,outcome:result.outcome,retired:result.retired,reason:result.reason||null});
     }catch{return json({ok:false,reason:'OWNER_RETIREMENT_UNAVAILABLE'},503);}
   }
   if (groupId === 'historical-closures') {
