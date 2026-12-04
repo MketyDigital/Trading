@@ -26,6 +26,8 @@ export function createMtprotoRecoveryRuntime({
   supervisorFactory = createMtprotoRecoverySupervisor,
 } = {}) {
   return async function runMtprotoRecovery(env = {}, { persistenceRuntime = null } = {}) {
+    // Explicit opt-out applies only to hosted container recovery, never external listeners.
+    if (env.MTPROTO_CONTAINER_RECOVERY_ENABLED === 'false') return { skipped: true, reason: 'HOSTED_MTPROTO_RECOVERY_DISABLED' };
     validateEnvironment(env, { persistenceRuntime });
 
     const sourceRepository = persistenceRuntime?.sourceConnections || null;

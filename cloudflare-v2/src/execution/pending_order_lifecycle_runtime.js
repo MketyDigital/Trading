@@ -55,6 +55,11 @@ export function createPendingOrderLifecycleRuntime({
           && snapshot.status === 'PENDING'
           && typeof snapshot.remainingLots === 'number'
           && Number.isFinite(snapshot.remainingLots) && snapshot.remainingLots > 0
+          && Number.isFinite(row.requestedLots) && row.requestedLots > 0
+          && Math.abs(snapshot.remainingLots - row.requestedLots) <= 1e-8
+          && (!row.lifecycleRole || row.lifecycleRole === 'PARENT') && !row.parentLegId
+          && (!row.originatingOrderId || row.originatingOrderId === row.brokerOrderId)
+          && (row.lastBrokerObservedAt == null || (Number.isFinite(row.lastBrokerObservedAt) && snapshot.observedAt >= row.lastBrokerObservedAt))
           && Array.isArray(snapshot.fills) && snapshot.fills.length === 0
           && Number.isFinite(snapshot.observedAt) && snapshot.observedAt >= 0) {
           unchangedPending++;

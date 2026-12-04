@@ -56,3 +56,10 @@ test('storage runtime uses the source repository without constructing Supabase',
   assert.deepEqual(lifecycleArgs, { sourceRepository, namespace,
     env: { TRADING_MASTER_KEY: 'master', MTPROTO_CONTAINER_NAMESPACE: namespace } });
 });
+
+test('explicit hosted recovery opt-out does not construct stores or touch namespaces', async () => {
+  const never=()=>{throw new Error('unexpected hosted recovery dependency');};
+  const run=createMtprotoRecoveryRuntime({storeFactory:never,lifecycleFactory:never,supervisorFactory:never});
+  assert.deepEqual(await run({MTPROTO_CONTAINER_RECOVERY_ENABLED:'false'}),{skipped:true,reason:'HOSTED_MTPROTO_RECOVERY_DISABLED'});
+  await assert.rejects(run({MTPROTO_CONTAINER_RECOVERY_ENABLED:'FALSE'}),/MTPROTO_RECOVERY_CONFIG_MISSING/);
+});

@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPendingOrderLifecycleRuntime } from '../src/execution/pending_order_lifecycle_runtime.js';
 
-function runtimeHarness({ account = { workspace_id: 'ws-1', account_id: 'acct-1', environment: 'demo' }, snapshot, createdAt = 1234 } = {}) {
+function runtimeHarness({ account = { workspace_id: 'ws-1', account_id: 'acct-1', environment: 'demo' }, snapshot, createdAt = 1234, rowPatch = {} } = {}) {
   const applied = [];
   const calls = [];
   const run = createPendingOrderLifecycleRuntime({
-    loadCandidates: async () => [{ workspaceId: 'ws-1', groupId: 'group-1', tradeAccountId: 'row-1', legId: 'leg-1', brokerOrderId: 'order-1', symbol: 'EURUSD', createdAt }],
+    loadCandidates: async () => [{ workspaceId: 'ws-1', groupId: 'group-1', tradeAccountId: 'row-1', legId: 'leg-1', brokerOrderId: 'order-1', symbol: 'EURUSD', createdAt, requestedLots: 0.1, ...rowPatch }],
     loadAccount: async (workspaceId, id) => { calls.push(['account', workspaceId, id]); return account; },
     readStatus: async (input) => { calls.push(['read', input.lifecycle.brokerOrderId]); return snapshot; },
     applySnapshot: async (input) => { applied.push(input); return { outcome: 'APPLIED' }; },
@@ -136,6 +136,7 @@ test('scheduled no-op optimization preserves suspicious or changing snapshots an
   for (const snapshot of [
     { ...base, fills: [{ positionId: 'p1', lots: 0.01 }] },
     { ...base, remainingLots: 0 },
+    { ...base, remainingLots: 0.09 },
     { ...base, remainingLots: null },
     { ...base, fills: undefined },
     { ...base, status: 'PARTIALLY_FILLED' },
@@ -163,5 +164,14 @@ test('no-op filter cannot bypass the existing workspace and broker identity gate
     assert.equal(result.unchangedPending, 0);
     assert.equal(result.snapshotRequests, 0);
     assert.equal(h.applied.length, 0);
+  }
+});
+
+test('no-op filter sends unknown volume, remainder, stale or changed order identity to normal validation', async () => {
+  const snapshot = { status:'PENDING',accountId:'acct-1',brokerOrderId:'order-1',environment:'demo',isLive:false,remainingLots:0.1,fills:[],observedAt:10 };
+  for (const rowPatch of [{requestedLots:undefined},{lifecycleRole:'PENDING_REMAINDER',parentLegId:'root'},{lastBrokerObservedAt:11},{originatingOrderId:'other'}]) {
+    const h=runtimeHarness({snapshot,rowPatch});
+    assert.equal((await h.run({PENDING_ORDER_LIFECYCLE_SYNC_ENABLED:'true'})).snapshotRequests,1);
+    assert.equal(h.applied.length,1);
   }
 });

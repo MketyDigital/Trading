@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createProductionPendingOrderLifecycleRuntime } from '../src/execution/pending_order_lifecycle_production.js';
 
-const row = { workspaceId: 'workspace-1', groupId: 'group-1', tradeAccountId: 'row-1', legId: 'leg-1', brokerOrderId: 'order-1', symbol: 'EURUSD', createdAt: 1234 };
+const row = { workspaceId: 'workspace-1', groupId: 'group-1', tradeAccountId: 'row-1', legId: 'leg-1', brokerOrderId: 'order-1', symbol: 'EURUSD', createdAt: 1234, requestedLots: 0.1 };
 const account = { id: 'row-1', workspace_id: 'workspace-1', account_id: 'demo-123', environment: 'demo' };
 const snapshot = { status: 'PARTIALLY_FILLED', accountId: 'demo-123', brokerOrderId: 'order-1', environment: 'demo', isLive: false, requestedLots: 0.1, remainingLots: 0.06, fills: [{ positionId: 'position-1', lots: 0.04, fillPrice: 1.08 }], observedAt: 1000 };
 

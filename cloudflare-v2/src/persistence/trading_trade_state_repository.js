@@ -189,14 +189,14 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
   async function listPendingOrderLifecycles({ limit = 200 } = {}) {
     await verifyTradingStorageAuthority(authority, { postgresDatabase });
     const size = Math.max(1, Math.min(500, Math.trunc(Number(limit) || 200)));
-    const sql = `SELECT l.workspace_id, l.runtime_leg_id, l.broker_order_id, l.created_at, g.runtime_group_id, g.trade_account_id, g.canonical_symbol
+    const sql = `SELECT l.workspace_id, l.runtime_leg_id, l.broker_order_id, l.created_at, l.lots, l.requested_lots, l.lifecycle_role, l.parent_leg_id, l.originating_order_id, l.last_broker_observed_at, g.runtime_group_id, g.trade_account_id, g.canonical_symbol
       FROM ${authority.kind === 'd1' ? '' : 'trading_storage.'}position_legs l JOIN ${authority.kind === 'd1' ? '' : 'trading_storage.'}position_groups g ON g.id = l.position_group_id
       WHERE l.status = 'PENDING' AND l.lifecycle_tracking_enabled = ${authority.kind === 'd1' ? '1' : 'true'} AND l.broker_order_id IS NOT NULL
       ORDER BY l.created_at ASC, l.id ASC LIMIT ${authority.kind === 'd1' ? '?' : '$1'}`;
     const rows = authority.kind === 'd1'
       ? (await authority.binding.prepare(sql).bind(size).all()).results || []
       : (await postgresDatabase.query(sql, [size])).rows || [];
-    return rows.map(row => ({ workspaceId: String(row.workspace_id), groupId: String(row.runtime_group_id || ''), tradeAccountId: String(row.trade_account_id || ''), legId: String(row.runtime_leg_id || ''), brokerOrderId: String(row.broker_order_id || ''), symbol: String(row.canonical_symbol || ''), createdAt: row.created_at ? new Date(row.created_at).getTime() : undefined }))
+    return rows.map(row => ({ workspaceId: String(row.workspace_id), groupId: String(row.runtime_group_id || ''), tradeAccountId: String(row.trade_account_id || ''), legId: String(row.runtime_leg_id || ''), brokerOrderId: String(row.broker_order_id || ''), symbol: String(row.canonical_symbol || ''), createdAt: row.created_at ? new Date(row.created_at).getTime() : undefined, requestedLots: row.requested_lots == null ? Number(row.lots) : Number(row.requested_lots), lifecycleRole: row.lifecycle_role ?? null, parentLegId: row.parent_leg_id ?? null, originatingOrderId: row.originating_order_id ?? null, lastBrokerObservedAt: row.last_broker_observed_at ? new Date(row.last_broker_observed_at).getTime() : null }))
       .filter(row => row.workspaceId && row.groupId && row.tradeAccountId && row.legId && row.brokerOrderId && row.symbol);
   }
 
