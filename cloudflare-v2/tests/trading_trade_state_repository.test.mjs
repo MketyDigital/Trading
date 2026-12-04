@@ -315,3 +315,43 @@ test('PostgreSQL observation writes explicit SL/TP changes and mirrors the same 
     assert.ok(setup.calls.some(call => call.tx && call.sql.includes('INSERT INTO trading_storage.replication_journal')));
   }
 });
+
+test('D1 maintenance repair guard blocks enabled controls, identity drift, shared positions, followers and unsettled deliveries', async () => {
+  const setup = testStore();
+  setup.sqlite.exec(readFileSync(new URL('../db/d1-migrations/0004_account_followers.sql', import.meta.url), 'utf8'));
+  setup.sqlite.exec("UPDATE trade_accounts SET server_name='Demo' WHERE id='account-1'");
+  const store = createTradingTradeStatePersistence({ authority: setup.authority });
+  await store.saveGroup(group);
+  const proof = { accountId: '123', serverName: 'Demo', environment: 'demo', isLive: false };
+  const check = (snapshot = proof) => store.checkBrokerActivityRepairEligibility(group.workspaceId, group.id, group.legs[0].legId, group.tradeAccountId, 'position-1', snapshot);
+  setup.sqlite.exec("UPDATE trading_runtime_controls SET enabled=1 WHERE control_key='broker_execution_enabled'");
+  assert.equal((await check()).reason, 'MAINTENANCE_CONTROLS_NOT_DISABLED');
+  setup.sqlite.exec("UPDATE trading_runtime_controls SET enabled=0");
+  assert.equal((await check({ ...proof, serverName: 'Wrong' })).reason, 'BROKER_IDENTITY_UNVERIFIED');
+  assert.deepEqual(await check(), { eligible: true });
+  await store.saveGroup({ ...group, id: 'other-group', legs: [{ ...group.legs[0], legId: 'other-leg' }] });
+  assert.equal((await check()).reason, 'POSITION_BINDING_NOT_UNIQUE');
+  setup.sqlite.exec("DELETE FROM position_legs WHERE runtime_leg_id='other-leg'");
+  setup.sqlite.exec("INSERT INTO trade_accounts(id,workspace_id,account_label,platform,account_id,environment) VALUES ('follower','workspace-1','Follower','mt5','456','DEMO')");
+  setup.sqlite.exec("INSERT INTO trading_account_followers(id,workspace_id,follower_account_id,parent_account_id,enabled) VALUES ('link','workspace-1','follower','account-1',0)");
+  assert.equal((await check()).reason, 'FOLLOWER_REVIEW_REQUIRED');
+  setup.sqlite.exec("DELETE FROM trading_account_followers");
+  setup.sqlite.exec("INSERT INTO destination_deliveries(id,workspace_id,destination_type,idempotency_key,status) VALUES ('delivery','workspace-1','mt5','key','PENDING')");
+  assert.equal((await check()).reason, 'DELIVERY_REVIEW_REQUIRED');
+  setup.sqlite.exec("UPDATE destination_deliveries SET status='FAILED',failure_class='TERMINAL'");
+  assert.deepEqual(await check(), { eligible: true });
+  setup.sqlite.close();
+});
+
+test('maintenance candidate pages rotate past blocked candidates independently of normal due filtering', async () => {
+  const setup = testStore();
+  const store = createTradingTradeStatePersistence({ authority: setup.authority });
+  await store.saveGroup(group);
+  await store.saveGroup({ ...group, id: 'other-group', legs: [{ ...group.legs[0], legId: 'other-leg', brokerPositionId: 'position-2' }] });
+  const first = await store.listBrokerTpProtectionCandidates({ pageSize: 1, pageSeed: 0, repairMode: true });
+  const second = await store.listBrokerTpProtectionCandidates({ pageSize: 1, pageSeed: 1, repairMode: true });
+  assert.equal(first.length, 1);
+  assert.equal(second.length, 1);
+  assert.notEqual(first[0].brokerPositionId, second[0].brokerPositionId);
+  setup.sqlite.close();
+});
