@@ -275,3 +275,53 @@ test('hydration does not rewrite identical groups but repairs changed local copi
   assert.equal(writes, 1);
   assert.deepEqual(await storage.get('group:g1'), fastGroup());
 });
+
+test('broker-confirmed full closure reconciles only the exact local leg, without broker dispatch', async () => {
+  const persistence = new MemoryPersistence();
+  const storage = new MemoryStorage();
+  const store = new TradeStateStore(storage, { persistence, workspaceId: 'ws1' });
+  const group = { ...fastGroup(), tradeAccountId: 'account-1', legs: [
+    { ...fastGroup().legs[0], lots: 0.03, executedLots: 0.03 },
+    { legId: 'leg-2', status: 'OPEN', brokerPositionId: 'p2', lots: 0.02 },
+    { legId: 'leg-3', status: 'PENDING', brokerOrderId: 'o3', lots: 0.01 },
+  ] };
+  await store.putGroup(group);
+  const proof = { tradeAccountId: 'account-1', brokerPositionId: 'p1', observedAt: now + 100,
+    snapshot: { positionId: 'p1', isOpen: false, initialLots: 0.03, closedLots: 0.03,
+      deals: [{ dealId: 'exit-1', positionId: 'p1', lots: 0.03, reason: 'SL' }] } };
+  const result = await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', proof);
+  assert.equal(result.outcome, 'APPLIED');
+  assert.equal(result.group.status, 'OPEN');
+  assert.equal(result.group.legs[0].status, 'CLOSED');
+  assert.equal(result.group.legs[0].lots, 0);
+  assert.equal(result.group.legs[0].executedLots, 0.03);
+  assert.deepEqual(result.group.legs[0].brokerDealIds, ['exit-1']);
+  assert.deepEqual(result.group.legs.slice(1), group.legs.slice(1));
+  const writes = persistence.saved.length;
+  assert.equal((await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', proof)).outcome, 'UNCHANGED');
+  assert.equal(persistence.saved.length, writes);
+  const restored = new TradeStateStore(new MemoryStorage(), { persistence, workspaceId: 'ws1' });
+  assert.equal((await restored.getGroup('g1')).legs[0].status, 'CLOSED');
+});
+
+test('state-only closure rejects uncertain, partial, stale and mismatched evidence', async () => {
+  const store = new TradeStateStore(new MemoryStorage(), { workspaceId: 'ws1' });
+  await store.putGroup({ ...fastGroup(), tradeAccountId: 'account-1',
+    legs: [{ ...fastGroup().legs[0], lastBrokerObservedAt: now }] });
+  const snapshot = { positionId: 'p1', isOpen: false, initialLots: 0.03, closedLots: 0.03,
+    deals: [{ dealId: 'exit-1', positionId: 'p1', lots: 0.03, reason: 'SL' }] };
+  const proof = { tradeAccountId: 'account-1', brokerPositionId: 'p1', observedAt: now + 100, snapshot };
+  for (const input of [
+    { ...proof, tradeAccountId: 'other' },
+    { ...proof, brokerPositionId: 'other' },
+    { ...proof, observedAt: now - 1 },
+    { ...proof, snapshot: { ...snapshot, isOpen: true } },
+    { ...proof, snapshot: { ...snapshot, closedLots: 0.01 } },
+    { ...proof, snapshot: { ...snapshot, deals: [{ ...snapshot.deals[0], lots: 0.01 }] } },
+    { ...proof, snapshot: { ...snapshot, deals: [{ ...snapshot.deals[0], positionId: 'other' }] } },
+  ]) {
+    assert.notEqual((await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', input)).outcome, 'APPLIED');
+  }
+  assert.equal((await store.getGroup('g1')).legs[0].status, 'OPEN');
+  assert.equal((await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', proof)).group.status, 'CLOSED');
+});
