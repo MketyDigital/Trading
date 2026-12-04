@@ -18,12 +18,27 @@ function persistenceFingerprint(group = {}) {
   return JSON.stringify(group);
 }
 
+function ownerRetired(leg) {
+  return ['CLOSED','CANCELLED'].includes(leg?.status) && String(leg?.failureCode || '').startsWith('OWNER_RETIRED:') && Number(leg.lots) === 0;
+}
+
 function reconciledTerminal(leg) {
+  if (ownerRetired(leg)) return true;
   return leg?.status === 'CLOSED' && leg.lastBrokerStatus === 'CLOSURE_RECONCILED'
     && Boolean(leg.brokerPositionId) && Number(leg.lots) === 0;
 }
 
 function preservesReconciledTerminal(before, after) {
+  if (ownerRetired(before)) return ownerRetired(after)
+    && before.status === after.status && before.failureCode === after.failureCode
+    && String(before.brokerOrderId ?? '') === String(after.brokerOrderId ?? '')
+    && String(before.originatingOrderId ?? '') === String(after.originatingOrderId ?? '')
+    && String(before.brokerPositionId ?? '') === String(after.brokerPositionId ?? '')
+    && before.lastBrokerObservedAt === after.lastBrokerObservedAt
+    && before.lastBrokerStatus === after.lastBrokerStatus
+    && before.lastBrokerSourceVersion === after.lastBrokerSourceVersion
+    && before.closedAt === after.closedAt
+    && JSON.stringify(before.brokerDealIds || []) === JSON.stringify(after.brokerDealIds || []);
   return reconciledTerminal(after)
     && String(before.brokerPositionId) === String(after.brokerPositionId)
     && before.lastBrokerObservedAt === after.lastBrokerObservedAt
@@ -198,6 +213,7 @@ export class TradeStateStore {
         throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
       }
     }
+    if (value.legs.some(ownerRetired) && !value.legs.some(l=>ACTIVE_STATUSES.has(l.status)) && ACTIVE_STATUSES.has(value.status)) value.status='CLOSED';
     const fingerprint = persistenceFingerprint(value);
     if (this.persistence && (expectedVersion !== null || this.persistedFingerprints.get(String(value.id)) !== fingerprint)) {
       try {
@@ -271,6 +287,7 @@ export class TradeStateStore {
     // An attempted new OPEN against its historical leg ID is a conflict,
     // not a successful binding of a new broker operation.
     if (reconciledTerminal(currentLeg)) {
+      if (ownerRetired(currentLeg)) throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
       if (['MODIFY_POSITION','CLOSE_PARTIAL','CLOSE_POSITION'].includes(actionTypeOf(execution))
         && (execution.brokerPositionId == null || String(execution.brokerPositionId) === String(currentLeg.brokerPositionId))) return group;
       throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
@@ -304,6 +321,51 @@ export class TradeStateStore {
     group.status = aggregateGroupStatus(group.legs, group.status);
     group.updatedAt = Number(nowMs);
     return this.putGroup(group);
+  }
+
+  // Administrative retirement is not broker evidence. Preserve the prior
+  // broker observation, deal IDs and executed volume; do not fabricate exit
+  // timestamps, prices or deals. Only exact, frozen identities are eligible.
+  async retireOwnerConfirmedLegs(groupId, {tradeAccountId, snapshotAt, manifest, protectedTickets} = {}) {
+    if (!this.workspaceId || !Number.isFinite(snapshotAt) || snapshotAt<=0 || snapshotAt>Date.now()
+      || !Array.isArray(manifest) || !manifest.length || manifest.length>50
+      || !Array.isArray(protectedTickets) || protectedTickets.length!==6) return {outcome:'BLOCKED',retired:0};
+    const versioned=await this.persistence?.loadGroupForRepair(this.workspaceId,groupId);
+    const group=versioned?.group;
+    if (!group || !versioned.version || String(group.workspaceId)!==this.workspaceId
+      || String(group.tradeAccountId)!==String(tradeAccountId)) return {outcome:'BLOCKED',retired:0};
+    // A group created/updated after the owner snapshot is never retired:
+    // an in-flight/new signal may have changed its broker binding.
+    if (!Number.isFinite(group.createdAt)||!Number.isFinite(group.updatedAt)||group.createdAt>snapshotAt||group.updatedAt>snapshotAt)
+      return {outcome:'STALE',retired:0};
+    const ids=new Set(protectedTickets.map(String));
+    const targets=new Map(manifest.map(item=>[String(item.legId),item]));
+    if(targets.size!==manifest.length)return {outcome:'BLOCKED',retired:0};
+    const ticketFields=['brokerPositionId','brokerOrderId','originatingOrderId'];
+    let retired=0;
+    const legs=group.legs.map(leg=>{
+      const item=targets.get(String(leg.legId));
+      if(!item)return leg;
+      if(!['OPEN','PENDING'].includes(leg.status)||leg.status!==item.status
+        || ticketFields.some(k=>String(leg[k]??'')!==String(item[k]??'')||ids.has(String(leg[k]??'')))
+        || !ticketFields.some(k=>String(leg[k]??'').trim())
+        || (leg.openedAt!=null && (!Number.isFinite(leg.openedAt)||leg.openedAt>snapshotAt))
+        || Number(leg.lots)!==Number(item.lots)) return leg;
+      // Preserve prior failure code as a suffix, no manufactured broker fact.
+      retired++;
+      return {...leg,status:leg.status==='OPEN'?'CLOSED':'CANCELLED',lots:0,
+        lifecycleTrackingEnabled:false,failureCode:'OWNER_RETIRED:'+String(leg.failureCode??'')};
+    });
+    // All-or-nothing for one group. No partially applied stale manifest.
+    if(retired!==targets.size)return {outcome:'STALE',retired:0};
+    const status=aggregateGroupStatus(legs,group.status);
+    try {
+      await this.putGroup({...group,legs,status,updatedAt:Date.now()},{expectedVersion:versioned.version});
+      return {outcome:'APPLIED',retired};
+    } catch(error) {
+      if(['TRADE_STATE_REPAIR_VERSION_CONFLICT','RECONCILED_TERMINAL_LEG_CONFLICT'].includes(error?.message))return {outcome:'STALE',retired:0};
+      throw error;
+    }
   }
 
   // State-only repair primitive. The caller must freshly authenticate the
@@ -405,6 +467,8 @@ export class TradeStateStore {
     const observedIndex = (group.legs || []).findIndex((leg) => String(leg.legId) === String(logicalLegId));
     if (observedIndex < 0) return { outcome: 'NOT_FOUND', group };
     const observedLeg = group.legs[observedIndex];
+    if (ownerRetired(observedLeg)) return { outcome:'UNCHANGED',group };
+    if (group.legs.some(l=>ownerRetired(l)&&String(l.originatingOrderId??l.brokerOrderId??'')===String(brokerOrderId??''))) return {outcome:'UNCHANGED',group};
     const rootLegId = String(observedLeg.parentLegId || logicalLegId);
     const parentIndex = (group.legs || []).findIndex((leg) => String(leg.legId) === rootLegId);
     const parent = parentIndex >= 0 ? group.legs[parentIndex] : observedLeg;

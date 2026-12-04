@@ -78,13 +78,16 @@ function d1TerminalGuard(rows) {
     sql: `NOT EXISTS (
       SELECT 1 FROM position_legs l JOIN position_groups g ON g.id=l.position_group_id
       WHERE g.workspace_id=? AND g.runtime_group_id=?
-        AND l.status='CLOSED' AND l.last_broker_status='CLOSURE_RECONCILED'
+        AND ((l.status='CLOSED' AND l.last_broker_status='CLOSURE_RECONCILED') OR substr(COALESCE(l.failure_code,''),1,14)='OWNER_RETIRED:')
         AND NOT EXISTS (
           SELECT 1 FROM json_each(?) incoming
           WHERE json_extract(incoming.value,'$.runtime_leg_id')=l.runtime_leg_id
-            AND json_extract(incoming.value,'$.status')='CLOSED'
-            AND json_extract(incoming.value,'$.last_broker_status')='CLOSURE_RECONCILED'
-            AND json_extract(incoming.value,'$.broker_position_id')=l.broker_position_id
+            AND json_extract(incoming.value,'$.status')=l.status
+            AND json_extract(incoming.value,'$.last_broker_status') IS l.last_broker_status
+            AND json_extract(incoming.value,'$.failure_code') IS l.failure_code
+            AND json_extract(incoming.value,'$.broker_position_id') IS l.broker_position_id
+            AND json_extract(incoming.value,'$.broker_order_id') IS l.broker_order_id
+            AND json_extract(incoming.value,'$.originating_order_id') IS l.originating_order_id
             AND CAST(json_extract(incoming.value,'$.lots') AS REAL)=0
             AND CAST(json_extract(incoming.value,'$.remaining_lots') AS REAL)=0
             AND json_extract(incoming.value,'$.last_broker_observed_at') IS l.last_broker_observed_at
@@ -100,14 +103,16 @@ function d1TerminalGuard(rows) {
 async function assertPostgresTerminalGuard(query, groupId, legs) {
   // The group upsert already acquired its row lock in this transaction.
   // An error rolls back the group update before any sibling leg is changed.
-  const result = await query(`SELECT runtime_leg_id, broker_position_id, last_broker_observed_at,
+  const result = await query(`SELECT runtime_leg_id, status, failure_code, broker_order_id, originating_order_id, last_broker_status, broker_position_id, last_broker_observed_at,
     closed_at,last_broker_source_version,broker_deal_ids
-    FROM trading_storage.position_legs WHERE position_group_id=$1 AND status='CLOSED'
-      AND last_broker_status='CLOSURE_RECONCILED' FOR UPDATE`, [groupId]);
+    FROM trading_storage.position_legs WHERE position_group_id=$1 AND ((status='CLOSED' AND last_broker_status='CLOSURE_RECONCILED') OR substr(COALESCE(failure_code,''),1,14)='OWNER_RETIRED:') FOR UPDATE`, [groupId]);
   const stamp = v => v == null ? null : new Date(v).getTime();
   for (const old of result.rows || []) {
     const leg = legs.find(item => String(item.runtime_leg_id) === String(old.runtime_leg_id));
-    if (!leg || leg.status !== 'CLOSED' || leg.last_broker_status !== 'CLOSURE_RECONCILED'
+    if (!leg || leg.status !== (old.status??'CLOSED') || leg.last_broker_status !== (old.last_broker_status??'CLOSURE_RECONCILED')
+      || (leg.failure_code??null)!==(old.failure_code??null)
+      || String(leg.broker_order_id??'')!==String(old.broker_order_id??'')
+      || String(leg.originating_order_id??'')!==String(old.originating_order_id??'')
       || String(leg.broker_position_id) !== String(old.broker_position_id)
       || Number(leg.lots) !== 0 || Number(leg.remaining_lots) !== 0
       || stamp(leg.last_broker_observed_at) !== stamp(old.last_broker_observed_at)
@@ -528,6 +533,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
           AND runtime_leg_id = ?
           AND (last_broker_observed_at IS NULL OR last_broker_observed_at < ?)
           AND NOT (status='CLOSED' AND COALESCE(last_broker_status,'')='CLOSURE_RECONCILED')
+          AND substr(COALESCE(failure_code,''),1,14)<>'OWNER_RETIRED:'
           AND EXISTS (
             SELECT 1 FROM trading_storage_control
             WHERE singleton_id = 1 AND active_authority = 'd1'
@@ -590,6 +596,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
           AND g.runtime_group_id = $${groupParam} AND l.runtime_leg_id = $${legParam}
           AND (l.last_broker_observed_at IS NULL OR l.last_broker_observed_at < $${observedParam})
           AND NOT (l.status='CLOSED' AND COALESCE(l.last_broker_status,'')='CLOSURE_RECONCILED')
+          AND substr(COALESCE(l.failure_code,''),1,14)<>'OWNER_RETIRED:'
         RETURNING l.id
       `, values);
       if (!updated.rows?.[0]?.id) return { outcome: 'STALE' };
