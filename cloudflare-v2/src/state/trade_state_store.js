@@ -2,6 +2,13 @@ import { correlateTradingEvent } from '../correlation/trade_correlator.js';
 
 const GROUP_PREFIX = 'group:';
 const ACTIVE_STATUSES = new Set(['OPEN', 'PLANNED', 'PENDING']);
+const ACTIVE_INDEXES = new WeakMap();
+
+function activeIndexFor(storage) {
+  if (!ACTIVE_INDEXES.has(storage)) ACTIVE_INDEXES.set(storage, { keys: null, generation: 0, writing: 0 });
+  return ACTIVE_INDEXES.get(storage);
+}
+function isActiveGroup(group) { return ACTIVE_STATUSES.has(String(group?.status || '')); }
 
 function groupKey(groupId) { return `${GROUP_PREFIX}${groupId}`; }
 
@@ -96,7 +103,7 @@ function executionPatch(currentLeg = {}, execution = {}, nowMs = Date.now()) {
 }
 
 export class TradeStateStore {
-  constructor(storage, { persistence = null, workspaceId = null } = {}) {
+  constructor(storage, { persistence = null, workspaceId = null, activeIndexEnabled = false } = {}) {
     if (!storage?.get || !storage?.put || !storage?.list) throw new TypeError('durable storage interface is required');
     if (persistence && (!persistence?.saveGroup || !persistence?.loadActive || !persistence?.loadGroup)) {
       throw new TypeError('trade state persistence interface is invalid');
@@ -106,6 +113,30 @@ export class TradeStateStore {
     this.workspaceId = workspaceId == null ? null : String(workspaceId);
     this.hydrated = false;
     this.persistedFingerprints = new Map();
+    this.activeIndexEnabled = activeIndexEnabled === true;
+    this.activeIndex = activeIndexFor(storage);
+  }
+
+  async putLocalGroup(key, value) {
+    const index = this.activeIndex;
+    // In-flight writes invalidate snapshots; overlapping writes conservatively
+    // discard the index. No additional durable keys or storage writes.
+    if (index.writing) index.keys = null;
+    index.writing++;
+    index.generation++;
+    try {
+      await this.storage.put(key, value);
+      if (index.keys) {
+        if (isActiveGroup(value)) index.keys.add(key);
+        else index.keys.delete(key);
+      }
+    } catch (error) {
+      index.keys = null;
+      throw error;
+    } finally {
+      index.writing--;
+      index.generation++;
+    }
   }
 
   async hydrateActive() {
@@ -115,7 +146,7 @@ export class TradeStateStore {
       const key = groupKey(group.id);
       const local = await this.storage.get(key);
       if (!local || persistenceFingerprint(local) !== persistenceFingerprint(group)) {
-        await this.storage.put(key, group);
+        await this.putLocalGroup(key, group);
       }
     }
     this.hydrated = true;
@@ -127,7 +158,7 @@ export class TradeStateStore {
     if (!this.persistence || !this.workspaceId) return null;
     const recovered = await this.persistence.loadGroup(this.workspaceId, groupId);
     if (!recovered) return null;
-    await this.storage.put(groupKey(groupId), recovered);
+    await this.putLocalGroup(groupKey(groupId), recovered);
     return recovered;
   }
 
@@ -149,15 +180,41 @@ export class TradeStateStore {
     const key = groupKey(group.id);
     const local = await this.storage.get(key);
     if (!local || persistenceFingerprint(local) !== fingerprint) {
-      await this.storage.put(key, value);
+      await this.putLocalGroup(key, value);
     }
     return value;
   }
 
   async listActive() {
     await this.hydrateActive();
+    const index = this.activeIndex;
+    if (this.activeIndexEnabled && index.keys && !index.writing) {
+      const generation = index.generation;
+      const keys = [...index.keys];
+      const groups = [];
+      for (let offset = 0; offset < keys.length; offset += 100) {
+        const chunk = keys.slice(offset, offset + 100);
+        // Real DO storage supports a bounded multi-key get. Keep compatibility
+        // with storage adapters that only implement single-key get.
+        const rows = await this.storage.get(chunk);
+        if (rows instanceof Map) {
+          groups.push(...chunk.map(key => rows.get(key)));
+        } else {
+          groups.push(...await Promise.all(chunk.map(key => this.storage.get(key))));
+        }
+      }
+      if (generation === index.generation && !index.writing && groups.every(isActiveGroup)) {
+        return groups;
+      }
+      index.keys = null;
+    }
+    const generation = index.generation;
     const rows = await this.storage.list({ prefix: GROUP_PREFIX });
-    return [...rows.values()].filter((group) => ACTIVE_STATUSES.has(String(group?.status || '')));
+    const active = [...rows.entries()].filter(([, group]) => isActiveGroup(group));
+    if (this.activeIndexEnabled && !index.writing && generation === index.generation) {
+      index.keys = new Set(active.map(([key]) => key));
+    }
+    return active.map(([, group]) => group);
   }
 
   async appendSourceEvent(groupId, externalEventId, nowMs = Date.now()) {
@@ -551,7 +608,7 @@ export class TradeStateStore {
         ...(Object.hasOwn(observation, 'takeProfit') ? { takeProfit: nextLeg.takeProfit } : {}),
       });
       if (result?.outcome === 'STALE') return { outcome: 'STALE', group };
-      await this.storage.put(groupKey(group.id), group);
+      await this.putLocalGroup(groupKey(group.id), group);
       return { outcome: 'APPLIED', group };
     }
     return { outcome: 'APPLIED', group: await this.putGroup(group) };
