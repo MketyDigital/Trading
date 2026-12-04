@@ -135,6 +135,19 @@ export function createBrokerTpProtectionRuntime({
         // Do not first persist the TP classifier's transient UNRESOLVED result:
         // that doubles writes and can suppress the real evidence at equal timestamps.
         const terminalActivity = snapshot?.isOpen === false && activity?.status === 'ACTIVITY_CONFIRMED';
+        if (env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED === 'true' && typeof reconcileActivity === 'function'
+          && terminalActivity && platform === 'mt5' && ['MANUAL','STOP_LOSS'].includes(activity.kind)) {
+          const result = await reconcileActivity({ candidate,account,snapshot,nowMs:Number(clock()) });
+          if (['APPLIED','UNCHANGED'].includes(result?.outcome)) {
+            reconciled += result.outcome==='APPLIED' ? 1 : 0;
+            repairUnchanged += result.outcome==='UNCHANGED' ? 1 : 0;
+            groupApplied += result.outcome==='APPLIED' ? 1 : 0;
+            continue;
+          }
+          // Unproven/follower-linked/TP cases retain the existing lifecycle.
+          // No claim of complete online reconciliation is made for them.
+          repairBlocked++;
+        }
         // When an open-position snapshot is available, persist one combined
         // protection observation below instead of writing a redundant
         // unresolved close-history observation first.
@@ -245,6 +258,6 @@ export function createBrokerTpProtectionRuntime({
         confirmed += result.confirmed; applied += result.applied; skipped += result.skipped; failed += result.failed;
       }
     }
-    return { status: failed ? (confirmed || activities || protections ? 'partial' : 'failed') : 'ok', scanned: candidates.length, confirmed, ...(activities ? { activities } : {}), ...(protections ? { protections } : {}), applied, skipped, failed, ...(maintenance ? { reconciled, repairBlocked, repairUnchanged, repairDeferredTp, repairEligible } : {}) };
+    return { status: failed ? (confirmed || activities || protections ? 'partial' : 'failed') : 'ok', scanned: candidates.length, confirmed, ...(activities ? { activities } : {}), ...(protections ? { protections } : {}), applied, skipped, failed, ...((maintenance || env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED === 'true') ? { reconciled, repairBlocked, repairUnchanged, repairDeferredTp, repairEligible } : {}) };
   };
 }

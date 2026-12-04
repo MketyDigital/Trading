@@ -145,9 +145,12 @@ export class TradeStateNode {
     const activityRepairMatch = path.match(/^\/groups\/([^/]+)\/legs\/([^/]+)\/reconcile-broker-activity$/);
     if (method === 'POST' && activityRepairMatch) {
       if (!headerWorkspaceId) return json({ error: 'workspace header required' }, 400);
-      if (!storageRuntimeEnabled(this.env) || this.env.BROKER_ACTIVITY_RECONCILIATION_MODE !== 'maintenance'
-        || this.env.BROKER_ACTIVITY_RECONCILIATION_DRAINED !== 'true'
-        || this.env.BROKER_ACTIVITY_RECONCILIATION_APPLY !== 'true') return json({ error: 'maintenance reconciliation disabled' }, 403);
+      const online = this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED === 'true';
+      const maintenance = this.env.BROKER_ACTIVITY_RECONCILIATION_MODE === 'maintenance'
+        && this.env.BROKER_ACTIVITY_RECONCILIATION_DRAINED === 'true'
+        && this.env.BROKER_ACTIVITY_RECONCILIATION_APPLY === 'true';
+      if (!storageRuntimeEnabled(this.env) || (!online && !maintenance)) return json({ error: 'broker reconciliation disabled' }, 403);
+      if (online && this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY !== 'true') return json({ error: 'online reconciliation apply disabled' },403);
       const payload = await body(request);
       if (!payload?.tradeAccountId || !payload?.brokerPositionId || !payload?.snapshot) return json({ error: 'closure evidence required' }, 400);
       const groupId = decodeURIComponent(activityRepairMatch[1]);
@@ -160,12 +163,12 @@ export class TradeStateNode {
           || payload.snapshot.deals.some(deal => !['OUT', 'OUT_BY', '1', '3'].includes(String(deal?.entry).toUpperCase()))) {
           return json({ outcome: 'BLOCKED', reason: 'FRESH_MT5_EXIT_EVIDENCE_REQUIRED' });
         }
-        const eligibility = await withTradingPersistence(this.env, 'checkBrokerActivityRepairEligibility',
+        const eligibility = await withTradingPersistence(this.env, online ? 'checkOnlineBrokerClosureEligibility' : 'checkBrokerActivityRepairEligibility',
           headerWorkspaceId, groupId, legId, payload.tradeAccountId, payload.brokerPositionId, payload.snapshot);
         if (!eligibility?.eligible) return json({ outcome: 'BLOCKED', reason: eligibility?.reason || 'REPAIR_ELIGIBILITY_UNAVAILABLE' });
         const result = await store.reconcileConfirmedBrokerClosure(groupId, legId, {
           tradeAccountId: payload.tradeAccountId, brokerPositionId: payload.brokerPositionId,
-          observedAt: payload.observedAt, snapshot: payload.snapshot, allowPartial: true, useAuthoritativeState: true,
+          observedAt: payload.observedAt, snapshot: payload.snapshot, allowPartial: !online, useAuthoritativeState: true, online,
         });
         return json({ outcome: result.outcome });
       };

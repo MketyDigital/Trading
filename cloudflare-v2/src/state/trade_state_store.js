@@ -176,7 +176,7 @@ export class TradeStateStore {
     return recovered;
   }
 
-  async putGroup(group, { expectedVersion = null } = {}) {
+  async putGroup(group, { expectedVersion = null, onlineRepair = null } = {}) {
     if (!group?.id) throw new TypeError('group id is required');
     if (this.workspaceId && group?.workspaceId && String(group.workspaceId) !== this.workspaceId) {
       throw new Error('trade state store workspace mismatch');
@@ -201,7 +201,7 @@ export class TradeStateStore {
     const fingerprint = persistenceFingerprint(value);
     if (this.persistence && (expectedVersion !== null || this.persistedFingerprints.get(String(value.id)) !== fingerprint)) {
       try {
-        await this.persistence.saveGroup(value, { expectedVersion });
+        await this.persistence.saveGroup(value, { expectedVersion, onlineRepair });
       } catch (error) {
         // If a prior DB commit survived but its DO cache update did not, a
         // terminal/version conflict is a signal to recover authoritative state,
@@ -310,7 +310,7 @@ export class TradeStateStore {
   // broker account/environment and independently preserve any downstream
   // management obligations. This method never invokes a broker executor.
   async reconcileConfirmedBrokerClosure(groupId, legId, {
-    tradeAccountId, brokerPositionId, observedAt, snapshot, allowPartial = false, useAuthoritativeState = false,
+    tradeAccountId, brokerPositionId, observedAt, snapshot, allowPartial = false, useAuthoritativeState = false, online = false,
   } = {}) {
     // Maintenance repair reads the current authority rather than a stale DO
     // cache. Normal state callers retain the existing local recovery path.
@@ -335,6 +335,7 @@ export class TradeStateStore {
     const closed = snapshot?.closedLots;
     const deals = snapshot?.deals;
     const tolerance = 1e-8;
+    if (online && (!versioned?.version || allowPartial)) return { outcome:'BLOCKED',group };
     const full = snapshot?.isOpen === false && Math.abs(initial - closed) <= tolerance;
     const partial = allowPartial === true && snapshot?.isOpen === true && initial - closed > tolerance;
     if (typeof observedAt !== 'number' || !Number.isFinite(observedAt) || observedAt <= 0
@@ -378,9 +379,10 @@ export class TradeStateStore {
     };
     next.status = aggregateGroupStatus(next.legs, group.status);
     try {
-      return { outcome: 'APPLIED', group: await this.putGroup(next, { expectedVersion: versioned?.version ?? null }) };
+      return { outcome: 'APPLIED', group: await this.putGroup(next, { expectedVersion: versioned?.version ?? null, onlineRepair: online ? {legId,brokerPositionId,snapshot} : null }) };
     } catch (error) {
       if (error?.message === 'TRADE_STATE_REPAIR_VERSION_CONFLICT') return { outcome:'STALE',group };
+      if (error?.message === 'ONLINE_CLOSURE_NOT_ELIGIBLE') return { outcome:'BLOCKED',group };
       throw error;
     }
   }

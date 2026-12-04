@@ -474,3 +474,30 @@ test('conditional D1 repair detects sibling observation changes and leaves journ
   await assert.rejects(store.saveGroup(close(fresh.group),{expectedVersion:fresh.version}),/TRADE_STATE_REPAIR_VERSION_CONFLICT/);
   setup.sqlite.close();
 });
+
+test('online MT5 standalone closure uses broker proof without disabling runtime controls or affecting other accounts', async()=>{
+  const setup=testStore();
+  setup.sqlite.exec(readFileSync(new URL('../db/d1-migrations/0004_account_followers.sql',import.meta.url),'utf8'));
+  setup.sqlite.exec("UPDATE trade_accounts SET server_name='Demo' WHERE id='account-1'");
+  setup.sqlite.exec("UPDATE trading_runtime_controls SET enabled=1");
+  setup.sqlite.exec("INSERT INTO destination_deliveries(id,workspace_id,destination_type,destination_ref,idempotency_key,status) VALUES('other','workspace-1','mt5','trade-account:other','other-key','PENDING')");
+  const store=createTradingTradeStatePersistence({authority:setup.authority});
+  const at=Date.now();
+  await store.saveGroup({...group,updatedAt:at-1000,legs:[{...group.legs[0],executedLots:0.02}]});
+  const snapshot={positionId:'position-1',accountId:'123',serverName:'Demo',environment:'demo',isLive:false,isOpen:false,initialLots:0.02,closedLots:0.02,deals:[{dealId:'exit',positionId:'position-1',lots:0.02,entry:'OUT',reason:'SL'}]};
+  const check=()=>store.checkOnlineBrokerClosureEligibility(group.workspaceId,group.id,group.legs[0].legId,group.tradeAccountId,'position-1',snapshot);
+  assert.equal((await check()).eligible,true);
+  const versioned=await store.loadGroupForRepair(group.workspaceId,group.id);
+  const next={...versioned.group,status:'CLOSED',updatedAt:at,legs:[{...versioned.group.legs[0],status:'CLOSED',lots:0,closedAt:at,lastBrokerObservedAt:at,lastBrokerStatus:'CLOSURE_RECONCILED',lastBrokerSourceVersion:'FULL_BROKER_CLOSE_EVIDENCE',brokerDealIds:['exit']}]};
+  const opts={expectedVersion:versioned.version,onlineRepair:{legId:group.legs[0].legId,brokerPositionId:'position-1',snapshot}};
+  setup.sqlite.exec("UPDATE destination_deliveries SET destination_ref='trade-account:account-1' WHERE id='other'");
+  assert.equal((await check()).eligible,false);
+  await assert.rejects(store.saveGroup(next,opts),/TRADE_STATE_REPAIR_VERSION_CONFLICT/);
+  assert.equal((await store.loadGroup(group.workspaceId,group.id)).status,'OPEN');
+  setup.sqlite.exec("UPDATE destination_deliveries SET destination_ref='trade-account:other' WHERE id='other'");
+  await store.saveGroup(next,opts);
+  assert.equal((await store.loadGroup(group.workspaceId,group.id)).status,'CLOSED');
+  assert.equal(setup.sqlite.prepare("SELECT status FROM destination_deliveries WHERE id='other'").get().status,'PENDING');
+  assert.equal(setup.sqlite.prepare("SELECT COUNT(*) n FROM trading_runtime_controls WHERE enabled=0").get().n,0);
+  setup.sqlite.close();
+});

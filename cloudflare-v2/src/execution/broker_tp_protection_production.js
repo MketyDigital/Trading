@@ -77,6 +77,7 @@ export function createProductionBrokerTpProtectionRuntime({
   return async function run(env = {}, { persistenceRuntime = null } = {}) {
     if (env.BROKER_TP_PROTECTION_ENABLED === 'false') return { status: 'disabled', scanned: 0, confirmed: 0, applied: 0, skipped: 0 };
     const maintenance = env.BROKER_ACTIVITY_RECONCILIATION_MODE === 'maintenance';
+    const online = env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED === 'true' && !maintenance;
     if (maintenance) {
       if (env.BROKER_ACTIVITY_RECONCILIATION_DRAINED !== 'true' || !persistenceRuntime?.runtimeControls?.getExecutionControls) {
         return { status: 'blocked', reason: 'MAINTENANCE_RECONCILIATION_NOT_READY', scanned: 0, applied: 0 };
@@ -267,12 +268,13 @@ export function createProductionBrokerTpProtectionRuntime({
       },
       loadSourceEvent,
       recordObservation,
-      reconcileActivity: maintenance ? async ({ candidate, snapshot, nowMs }) => {
+      reconcileActivity: (maintenance || online) ? async ({ candidate, snapshot, nowMs }) => {
         // Dry-run is the default. It reads eligibility but never calls the DO
         // repair endpoint or changes a position.
-        if (env.BROKER_ACTIVITY_RECONCILIATION_APPLY !== 'true') {
-          if (!persistenceRuntime?.tradeState?.checkBrokerActivityRepairEligibility) return { outcome: 'BLOCKED' };
-          const eligibility = await persistenceRuntime.tradeState.checkBrokerActivityRepairEligibility(
+        if (online ? env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY !== 'true' : env.BROKER_ACTIVITY_RECONCILIATION_APPLY !== 'true') {
+          const check = online ? persistenceRuntime?.tradeState?.checkOnlineBrokerClosureEligibility : persistenceRuntime?.tradeState?.checkBrokerActivityRepairEligibility;
+          if (typeof check !== 'function') return { outcome:'BLOCKED' };
+          const eligibility = await check(
             candidate.workspaceId, candidate.groupId, candidate.legId, candidate.tradeAccountId, candidate.brokerPositionId, snapshot);
           return { outcome: eligibility?.eligible ? 'ELIGIBLE' : 'BLOCKED' };
         }

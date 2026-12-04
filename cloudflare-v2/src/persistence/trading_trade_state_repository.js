@@ -118,6 +118,37 @@ async function assertPostgresTerminalGuard(query, groupId, legs) {
   }
 }
 
+// Standalone full MT5 closure repair. This deliberately does not change
+// runtime execution switches or assume that a follower/TP obligation ended.
+function onlineClosureGuard(d1, workspaceId,groupId,legId,tradeAccountId,positionId,snapshot) {
+  const environment=String(snapshot?.environment || '').toLowerCase();
+  const nonTpExit=Array.isArray(snapshot?.deals) && snapshot.deals.length>0 &&
+    snapshot.deals.every(deal=>['OUT','OUT_BY','1','3'].includes(String(deal?.entry).toUpperCase())
+      && ['SL','STOP_LOSS','4','CLIENT','MOBILE','WEB','EXPERT','MANUAL','0','1','2','3'].includes(String(deal?.reason).toUpperCase()));
+  if (!snapshot?.accountId || !snapshot?.serverName || !['demo','live'].includes(environment)
+    || snapshot.isLive !== (environment==='live') || snapshot.isOpen!==false || String(snapshot.positionId)!==String(positionId)
+    || !nonTpExit) return null;
+  const schema=d1?'':'trading_storage.';
+  const args=[String(workspaceId),String(groupId),String(legId),String(tradeAccountId),String(positionId),String(snapshot.accountId),String(snapshot.serverName),environment,`trade-account:${tradeAccountId}`];
+  const values=d1?[]:args;
+  const p=n=>{if(d1){values.push(args[n-1]);return'?';}return'$'+n;};
+  const sql=`EXISTS(SELECT 1 FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id
+    WHERE g.workspace_id=${p(1)} AND g.runtime_group_id=${p(2)} AND l.runtime_leg_id=${p(3)}
+    AND g.trade_account_id=${p(4)} AND l.broker_position_id=${p(5)} AND l.status='OPEN' AND g.position_mode='HEDGED')
+    AND (SELECT COUNT(*) FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id
+      WHERE g.workspace_id=${p(1)} AND g.trade_account_id=${p(4)} AND l.broker_position_id=${p(5)}
+      AND l.status IN ('OPEN','PENDING','PLANNED'))=1
+    AND EXISTS(SELECT 1 FROM ${schema}trade_accounts WHERE workspace_id=${p(1)} AND id=${p(4)}
+      AND account_id=${p(6)} AND server_name=${p(7)} AND LOWER(environment)=${p(8)}
+      AND LOWER(platform)='mt5' AND is_active=${d1?'1':'TRUE'})
+    AND NOT EXISTS(SELECT 1 FROM ${schema}trading_account_followers WHERE workspace_id=${p(1)}
+      AND (parent_account_id=${p(4)} OR follower_account_id=${p(4)}))
+    AND NOT EXISTS(SELECT 1 FROM ${schema}destination_deliveries WHERE workspace_id=${p(1)}
+      AND destination_type IN ('mt5','ctrader') AND (destination_ref IS NULL OR destination_ref IN (${p(4)},${p(9)}))
+      AND (status IN ('PENDING','RETRYABLE','UNCERTAIN') OR failure_class='STATE_BINDING_PENDING'))`;
+  return {sql,values};
+}
+
 function pgUpsertSql(table, row, conflictColumns, schema = 'trading_storage') {
   const columns = Object.keys(row);
   const values = Object.values(row);
@@ -160,9 +191,15 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
   if (!authority || !['d1', 'postgres'].includes(authority.kind)) throw new TypeError('Resolved D1 or PostgreSQL authority is required');
   if (authority.kind === 'postgres' && !postgresDatabase) throw new TypeError('Connected PostgreSQL database is required');
 
-  async function saveGroup(group, { expectedVersion = null } = {}) {
+  async function saveGroup(group, { expectedVersion = null, onlineRepair = null } = {}) {
     if (expectedVersion !== null && (typeof expectedVersion !== 'string' || !expectedVersion || expectedVersion.length > 250000)) throw new Error('INVALID_TRADE_STATE_REPAIR_VERSION');
     const rows = groupToPersistenceRows(group);
+    const onlineGuard = onlineRepair ? onlineClosureGuard(authority.kind==='d1',group.workspaceId,group.id,
+      onlineRepair.legId,group.tradeAccountId,onlineRepair.brokerPositionId,onlineRepair.snapshot) : null;
+    if (onlineRepair && (!expectedVersion || !onlineGuard || !rows.legs.some(l=>l.runtime_leg_id===String(onlineRepair.legId)
+      && l.broker_position_id===String(onlineRepair.brokerPositionId) && l.status==='CLOSED' && l.last_broker_status==='CLOSURE_RECONCILED'))) {
+      throw new Error('ONLINE_CLOSURE_NOT_ELIGIBLE');
+    }
     const event = {
       authorityEpoch: authority.authorityEpoch,
       direction: authority.kind === 'd1' ? 'd1_to_postgres' : 'postgres_to_d1',
@@ -190,9 +227,9 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
       ))];
       const versionCheck = expectedVersion === null ? '' : ` AND EXISTS(SELECT 1 FROM position_groups g WHERE g.workspace_id=? AND g.runtime_group_id=? AND ${d1RepairVersionSql}=?)`;
       const versionValues = expectedVersion === null ? [] : [rows.group.workspace_id,rows.group.runtime_group_id,expectedVersion];
-      const guardSql = `${authoritySql} AND (${terminalGuard.sql})${versionCheck}`;
+      const guardSql = `${authoritySql} AND (${terminalGuard.sql})${versionCheck}${onlineGuard ? ` AND (${onlineGuard.sql})` : ''}`;
       const journal = prepareD1ReplicationAppendStatements(authority.binding, event, {
-        now: () => now(), guardSql, guardValues: [authority.authorityEpoch, ...terminalGuard.values, ...versionValues],
+        now: () => now(), guardSql, guardValues: [authority.authorityEpoch, ...terminalGuard.values, ...versionValues, ...(onlineGuard?.values || [])],
       });
       const results = await authority.binding.batch(claimGuard ? [...journal.statements,...statements] : [...statements,...journal.statements]);
       if (claimGuard && Number(results?.[1]?.meta?.changes || 0) !== 1) {
@@ -217,6 +254,13 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
           const currentLegs = (await query(`SELECT to_jsonb(l) AS raw_leg FROM trading_storage.position_legs l
             WHERE position_group_id=$1 ORDER BY id FOR UPDATE`,[current.id])).rows?.map(r=>r.raw_leg) || [];
           if (pgRepairVersion(current,currentLegs) !== expectedVersion) throw new Error('TRADE_STATE_REPAIR_VERSION_CONFLICT');
+        }
+        if (onlineGuard) {
+          // Lock the account during the conditional repair. Follower links and
+          // outstanding account deliveries are rechecked in this transaction.
+          await query('SELECT id FROM trading_storage.trade_accounts WHERE workspace_id=$1 AND id=$2 FOR UPDATE',[group.workspaceId,group.tradeAccountId]);
+          const eligible=(await query(`SELECT (${onlineGuard.sql}) AS eligible`,onlineGuard.values)).rows?.[0];
+          if (eligible?.eligible!==true) throw new Error('ONLINE_CLOSURE_NOT_ELIGIBLE');
         }
         const groupUpsert = pgUpsertSql('position_groups', rows.group, ['workspace_id', 'runtime_group_id']);
         const saved = await query(groupUpsert.sql, groupUpsert.values);
@@ -570,5 +614,15 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     return { eligible: true };
   }
 
-  return { saveGroup, loadGroup, loadGroupForRepair, loadActive, listPendingOrderLifecycles, hasSourceEventGroup, listBrokerTpProtectionCandidates, recordBrokerObservation, checkBrokerActivityRepairEligibility, listHistoricalClosureCandidates };
+  async function checkOnlineBrokerClosureEligibility(workspaceId,groupId,legId,tradeAccountId,positionId,snapshot) {
+    await verifyTradingStorageAuthority(authority,{postgresDatabase});
+    const guard=onlineClosureGuard(authority.kind==='d1',workspaceId,groupId,legId,tradeAccountId,positionId,snapshot);
+    if(!guard)return{eligible:false,reason:'ONLINE_CLOSURE_NOT_ELIGIBLE'};
+    const sql=`SELECT (${guard.sql}) AS eligible`;
+    const result=authority.kind==='d1' ? await authority.binding.prepare(sql).bind(...guard.values).first()
+      : (await postgresDatabase.query(sql,guard.values)).rows?.[0];
+    return {eligible:result?.eligible===true||result?.eligible===1};
+  }
+
+  return { saveGroup, loadGroup, loadGroupForRepair, checkOnlineBrokerClosureEligibility, loadActive, listPendingOrderLifecycles, hasSourceEventGroup, listBrokerTpProtectionCandidates, recordBrokerObservation, checkBrokerActivityRepairEligibility, listHistoricalClosureCandidates };
 }

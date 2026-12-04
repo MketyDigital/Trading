@@ -325,3 +325,14 @@ test('confirmed non-TP terminal activity writes only final evidence and preserve
   assert.equal(records,1);assert.equal(applies,1);
   assert.deepEqual(observations.map(x=>[x.status,x.reason]),[['ACTIVITY_CONFIRMED','STOP_LOSS']]);
 });
+
+test('online confirmed standalone full closure bypasses historical management dispatch',async()=>{
+  let repairs=0,events=0,observations=0;
+  const {run,calls}=runtime({readPositionCloseStatus:async()=>({...snapshot,deals:[{...snapshot.deals[0],reason:'SL'}]}),
+    reconcileActivity:async()=>{repairs++;return{outcome:'APPLIED'};},
+    recordObservation:async()=>{observations++;},
+    recordActivityEvent:async()=>{events++;return{eventId:'should-not-exist'};},
+    applyActivity:async()=>{throw Error('must not issue close command');}});
+  const result=await run({BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED:'true'});
+  assert.equal(result.reconciled,1);assert.equal(repairs,1);assert.equal(events,0);assert.equal(observations,0);assert.equal(calls.applies,0);
+});
