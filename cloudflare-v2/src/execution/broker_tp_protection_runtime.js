@@ -86,7 +86,7 @@ export function createBrokerTpProtectionRuntime({
       groups.get(key).push(candidate);
     }
     let confirmed = 0; let applied = 0; let activities = 0; let protections = 0; let skipped = 0; let failed = 0;
-    let reconciled = 0; let repairBlocked = 0; let repairUnchanged = 0; let repairDeferredTp = 0;
+    let reconciled = 0; let repairBlocked = 0; let repairUnchanged = 0; let repairDeferredTp = 0; let repairEligible = 0;
     const observe = async (details) => {
       if (typeof recordObservation !== 'function') return;
       try { await recordObservation(details); } catch {}
@@ -104,7 +104,7 @@ export function createBrokerTpProtectionRuntime({
           || !isTrue(account.is_active ?? account.isActive) || (!maintenance && !isTrue(account.execution_enabled ?? account.executionEnabled))) { groupSkipped++; continue; }
         const platform = accountPlatform(account);
         const environment = accountEnvironment(account);
-        if (!['mt5', 'ctrader'].includes(platform) || !['demo', 'live'].includes(environment)) { groupSkipped++; continue; }
+        if (!['mt5', 'ctrader'].includes(platform) || (maintenance && platform !== 'mt5') || !['demo', 'live'].includes(environment)) { groupSkipped++; continue; }
         const snapshot = await readPositionCloseStatus({ account, candidate, nowMs: Number(clock()) });
         const closeIdentityMatches = identityMatches(account, candidate, snapshot);
         if (maintenance) {
@@ -119,6 +119,7 @@ export function createBrokerTpProtectionRuntime({
           const result = await reconcileActivity({ candidate, account, snapshot, nowMs: Number(clock()) });
           if (result?.outcome === 'APPLIED') { reconciled++; groupApplied++; }
           else if (result?.outcome === 'UNCHANGED') { repairUnchanged++; }
+          else if (result?.outcome === 'ELIGIBLE') { repairEligible++; }
           else { repairBlocked++; groupSkipped++; }
           continue;
         }
@@ -239,6 +240,6 @@ export function createBrokerTpProtectionRuntime({
         confirmed += result.confirmed; applied += result.applied; skipped += result.skipped; failed += result.failed;
       }
     }
-    return { status: failed ? (confirmed || activities || protections ? 'partial' : 'failed') : 'ok', scanned: candidates.length, confirmed, ...(activities ? { activities } : {}), ...(protections ? { protections } : {}), applied, skipped, failed, ...(maintenance ? { reconciled, repairBlocked, repairUnchanged, repairDeferredTp } : {}) };
+    return { status: failed ? (confirmed || activities || protections ? 'partial' : 'failed') : 'ok', scanned: candidates.length, confirmed, ...(activities ? { activities } : {}), ...(protections ? { protections } : {}), applied, skipped, failed, ...(maintenance ? { reconciled, repairBlocked, repairUnchanged, repairDeferredTp, repairEligible } : {}) };
   };
 }
