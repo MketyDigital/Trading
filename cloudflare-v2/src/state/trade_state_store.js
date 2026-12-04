@@ -205,6 +205,65 @@ export class TradeStateStore {
     return this.putGroup(group);
   }
 
+  // State-only repair primitive. The caller must freshly authenticate the
+  // broker account/environment and independently preserve any downstream
+  // management obligations. This method never invokes a broker executor.
+  async reconcileConfirmedBrokerClosure(groupId, legId, {
+    tradeAccountId, brokerPositionId, observedAt, snapshot,
+  } = {}) {
+    const group = await this.getGroup(groupId);
+    if (!group) return { outcome: 'NOT_FOUND', group: null };
+    if (!this.workspaceId || String(group.workspaceId) !== this.workspaceId
+      || !tradeAccountId || String(group.tradeAccountId) !== String(tradeAccountId)
+      || !brokerPositionId || String(snapshot?.positionId) !== String(brokerPositionId)) {
+      return { outcome: 'MISMATCH', group };
+    }
+    const matching = (group.legs || []).filter(leg => String(leg.brokerPositionId ?? '') === String(brokerPositionId));
+    if (matching.length !== 1 || String(matching[0].legId) !== String(legId)) return { outcome: 'MISMATCH', group };
+    const leg = matching[0];
+    const initial = snapshot?.initialLots;
+    const closed = snapshot?.closedLots;
+    const deals = snapshot?.deals;
+    const tolerance = 1e-8;
+    if (typeof observedAt !== 'number' || !Number.isFinite(observedAt) || observedAt <= 0
+      || snapshot?.isOpen !== false || typeof initial !== 'number' || typeof closed !== 'number'
+      || !Number.isFinite(initial) || !Number.isFinite(closed) || initial <= 0 || closed <= 0
+      || Math.abs(initial - closed) > tolerance || !Array.isArray(deals) || !deals.length || deals.length > 100
+      || deals.some(deal => !String(deal?.dealId ?? '').trim()
+        || String(deal?.positionId ?? '') !== String(brokerPositionId)
+        || typeof deal?.lots !== 'number' || !Number.isFinite(deal.lots) || deal.lots <= 0)) {
+      return { outcome: 'UNRESOLVED', group };
+    }
+    const dealIds = deals.map(deal => String(deal.dealId).trim()).sort();
+    if (new Set(dealIds).size !== dealIds.length
+      || Math.abs(deals.reduce((sum, deal) => sum + deal.lots, 0) - closed) > tolerance) {
+      return { outcome: 'UNRESOLVED', group };
+    }
+    if (leg.status === 'CLOSED') return { outcome: 'UNCHANGED', group };
+    if (leg.status !== 'OPEN') return { outcome: 'MISMATCH', group };
+    const prior = Number(leg.lastBrokerObservedAt);
+    if ((Number.isFinite(prior) && observedAt <= prior)
+      || (Number.isFinite(Number(group.updatedAt)) && observedAt < Number(group.updatedAt))) {
+      return { outcome: 'STALE', group };
+    }
+    const currentLots = Number(leg.lots);
+    if (!Number.isFinite(currentLots) || currentLots <= 0 || currentLots > closed + tolerance) {
+      return { outcome: 'UNRESOLVED', group };
+    }
+    const next = { ...group,
+      legs: group.legs.map(current => current === leg ? {
+        ...current, status: 'CLOSED', lots: 0, closedAt: observedAt,
+        lastBrokerObservedAt: observedAt, lastBrokerStatus: 'CLOSURE_RECONCILED',
+        lastBrokerSourceVersion: 'FULL_BROKER_CLOSE_EVIDENCE',
+        lastBrokerSnapshotFingerprint: null,
+        brokerDealIds: [...new Set([...(current.brokerDealIds || []).map(String), ...dealIds])],
+      } : current),
+      updatedAt: observedAt,
+    };
+    next.status = aggregateGroupStatus(next.legs, group.status);
+    return { outcome: 'APPLIED', group: await this.putGroup(next) };
+  }
+
   async reconcilePendingOrderSnapshot(groupId, logicalLegId, {
     tradeAccountId,
     brokerOrderId,
