@@ -163,6 +163,9 @@ function buildPlannedSimulationManagementActions(group, management) {
 function buildSimulationManagementActions(group, management) {
   const brokerBound = buildManagementActions(group, management);
   if (brokerBound.length > 0) return brokerBound;
+  if (['CLOSE', 'CLOSE_ALL', 'CLOSE_PARTIAL', 'CANCEL_PENDING'].includes(management?.type)
+    && (management.brokerPositionId ?? management.broker_position_id ?? management.positionId ?? management.position_id
+      ?? management.brokerOrderId ?? management.broker_order_id ?? management.orderId ?? management.order_id)) return [];
   return buildPlannedSimulationManagementActions(group, management);
 }
 
