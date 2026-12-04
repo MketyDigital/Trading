@@ -56,9 +56,20 @@ async function saveCheckpoint(authority, postgresDatabase, { direction, authorit
   });
 }
 
-function safeReplicationErrorCode(error) {
-  const code = String(error?.code || (error?.name && error.name !== 'Error' ? error.name : '') || 'REPLICATION_APPLY_FAILED');
-  return /^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(code) ? code : 'REPLICATION_APPLY_FAILED';
+// PostgreSQL SQLSTATEs commonly start with digits (e.g. 23503).
+// Persist only bounded, fixed-format classifications; never raw provider
+// messages, constraints, credentials, customer IDs or payloads.
+export function safeReplicationErrorCode(error) {
+  const code = String(error?.code || '');
+  if (/^[0-9A-Z]{5}$/.test(code)) return 'PG_SQLSTATE_' + code;
+  if (['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND','EHOSTUNREACH','EPIPE'].includes(code)) return code;
+  if (error?.name === 'ReplicationGapError') return 'REPLICATION_SEQUENCE_GAP';
+  const message = String(error?.message || '');
+  if (message.startsWith('Unsupported trading replication entity:')) return 'REPLICATION_ENTITY_UNSUPPORTED';
+  if (message.includes('Passive PostgreSQL replica rejected stale or mismatched authority epoch')) return 'REPLICATION_TARGET_AUTHORITY_MISMATCH';
+  if (message.startsWith('Passive PostgreSQL replica could not update') || message === 'Passive PostgreSQL replica rejected broker observation') return 'REPLICATION_TARGET_ROW_MISSING';
+  if (message.startsWith('Invalid ') || message.startsWith('Unsupported ')) return 'REPLICATION_PAYLOAD_INVALID';
+  return 'REPLICATION_APPLY_FAILED';
 }
 
 async function readSourceSequence(authority, postgresDatabase, direction) {

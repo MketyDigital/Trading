@@ -6,3 +6,15 @@ test('dispatcher applies runtime controls, delivery state, and operation evidenc
 test('dispatcher rejects unknown entities and stale epochs',async()=>{const s=setup();await assert.rejects(()=>applyTradingReplicationEvent({direction:'postgres_to_d1',authorityEpoch:1,entityType:'unhandled',entityId:'x',operation:'upsert',payload:{}},{targetAuthority:s.targetAuthority}),/Unsupported trading replication entity/);await assert.rejects(()=>applyTradingReplicationEvent({direction:'postgres_to_d1',authorityEpoch:2,entityType:'trading_runtime_control',entityId:'x',operation:'upsert',payload:{controlKey:'x',enabled:true}},{targetAuthority:s.targetAuthority}),/authority epoch/);s.sqlite.close();});
 
 test('dispatcher applies source-feed and source-connection replication to passive D1',async()=>{const s=setup();const source={direction:'postgres_to_d1',authorityEpoch:1,entityType:'source_connection',entityId:'src',operation:'upsert',payload:{id:'src',row:{workspace_id:'ws',source_type:'telegram',source_instance_id:'source-1',secret_ciphertext:'enc',source_family:'telegram',provider_type:'telegram_bot_api',is_active:true}}};await applyTradingReplicationEvent(source,{targetAuthority:s.targetAuthority});const feed={direction:'postgres_to_d1',authorityEpoch:1,entityType:'source_feed',entityId:'feed-1',operation:'upsert',payload:{id:'feed-1',row:{workspace_id:'ws',source_connection_id:'src',provider_feed_id:'-1001',feed_type:'telegram_chat',is_active:true,metadata:{replicated:true}}}};await applyTradingReplicationEvent(feed,{targetAuthority:s.targetAuthority});assert.equal(s.sqlite.prepare("SELECT is_active FROM source_feeds WHERE id='feed-1'").get().is_active,1);assert.equal(s.sqlite.prepare("SELECT is_active FROM source_connections WHERE id='src'").get().is_active,1);s.sqlite.close();});
+
+test('dispatcher sends broker observation events to the existing exact-leg applier',async()=>{
+ const s=setup();
+ try{
+  await applyTradingReplicationEvent({direction:'postgres_to_d1',authorityEpoch:1,entityType:'trade_state_group',entityId:'ws:group',operation:'upsert',payload:{group:{workspace_id:'ws',runtime_group_id:'group',canonical_symbol:'EURUSD',side:'BUY',order_type:'MARKET',status:'OPEN'},legs:[{workspace_id:'ws',runtime_leg_id:'leg',target_index:1,lots:0.1,status:'OPEN'}]}},{targetAuthority:s.targetAuthority});
+  const event={direction:'postgres_to_d1',authorityEpoch:1,entityType:'trade_state_broker_observation',entityId:'ws:group:leg',operation:'upsert',payload:{workspace_id:'ws',runtime_group_id:'group',runtime_leg_id:'leg',patch:{last_broker_observed_at:'2026-12-04T00:00:00Z',last_broker_status:'ACTIVITY_CONFIRMED',stop_loss:1.05}}};
+  const result=await applyTradingReplicationEvent(event,{targetAuthority:s.targetAuthority});
+  assert.equal(result.observation,true);
+  const row=s.sqlite.prepare("SELECT last_broker_status,stop_loss FROM position_legs WHERE runtime_leg_id='leg'").get();
+  assert.equal(row.last_broker_status,'ACTIVITY_CONFIRMED');assert.equal(row.stop_loss,1.05);
+ }finally{s.sqlite.close();}
+});
