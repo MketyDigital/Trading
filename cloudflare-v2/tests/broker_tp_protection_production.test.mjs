@@ -131,3 +131,36 @@ test('opt-in production broker observation batching coalesces independent groups
   assert.deepEqual(calls[0].body.items.map(x => x.groupId).sort(), ['group-1', 'group-2']);
   assert.ok(calls[0].body.items.every(x => x.observation.status === 'NO_CHANGE'));
 });
+
+test('maintenance adapter refuses enabled controls and uses only the authenticated repair endpoint', async () => {
+  const calls = [];
+  let enabled = true;
+  const runtime = createProductionBrokerTpProtectionRuntime({
+    executionDepsFactory: () => ({
+      accountLoader: async () => ({ id: 'account-1', workspace_id: 'workspace-1', account_id: '123', platform: 'mt5', environment: 'demo', is_active: true, execution_enabled: false }),
+      readBrokerPositionCloseStatus: async () => ({ accountId: '123', serverName: 'Demo', positionId: '7001', environment: 'demo', isLive: false, isOpen: false,
+        initialLots: 0.1, closedLots: 0.1, deals: [{ dealId: 'deal-1', positionId: '7001', lots: 0.1, entry: 'OUT', reason: 'SL' }] }),
+    }),
+    orchestrateFn: async () => { throw new Error('must not orchestrate'); },
+    executionStageFn: async () => { throw new Error('must not execute'); },
+    clock: () => 1770000010000,
+  });
+  const persistenceRuntime = { runtimeControls: { async getExecutionControls() {
+    const control = { ok: true, enabled }; return { tradingAccess: control, brokerExecution: control, liveBrokerExecution: control };
+  } }, tradeState: { async listBrokerTpProtectionCandidates(options) {
+    assert.equal(options.repairMode, true);
+    return [{ workspaceId: 'workspace-1', groupId: 'group-1', tradeAccountId: 'account-1', legId: 'leg-1', brokerPositionId: '7001', targetIndex: 1 }];
+  } } };
+  const env = { BROKER_ACTIVITY_RECONCILIATION_MODE: 'maintenance', BROKER_ACTIVITY_RECONCILIATION_DRAINED: 'true', TRADE_STATE_INTERNAL_TOKEN: 'test',
+    TRADE_STATE_NAMESPACE: { idFromName: x => x, get: () => ({ async fetch(url, options) {
+      calls.push({ url, body: JSON.parse(options.body) }); return Response.json({ outcome: 'APPLIED' });
+    } }) } };
+  assert.equal((await runtime(env, { persistenceRuntime })).status, 'blocked');
+  assert.equal(calls.length, 0);
+  enabled = false;
+  const result = await runtime(env, { persistenceRuntime });
+  assert.equal(result.reconciled, 1);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /reconcile-broker-activity$/);
+  assert.equal(calls[0].body.snapshot.isOpen, false);
+});
