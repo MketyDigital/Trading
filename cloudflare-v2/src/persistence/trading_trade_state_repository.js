@@ -123,12 +123,16 @@ async function assertPostgresTerminalGuard(query, groupId, legs) {
 // runtime execution switches or assume that a follower/TP obligation ended.
 function onlineClosureGuard(d1, workspaceId,groupId,legId,tradeAccountId,positionId,snapshot) {
   const environment=String(snapshot?.environment || '').toLowerCase();
+  const initial=snapshot?.initialLots,closed=snapshot?.closedLots;
+  const fullVolume=typeof initial==='number' && Number.isFinite(initial) && initial>0 && typeof closed==='number' && Number.isFinite(closed) && Math.abs(initial-closed)<=1e-8;
+  const deals=snapshot?.deals;
+  const exactDeals=Array.isArray(deals) && deals.length>0 && deals.length<=100 && deals.every(deal=>String(deal?.positionId)===String(positionId) && String(deal?.dealId??'').trim() && typeof deal.lots==='number' && Number.isFinite(deal.lots) && deal.lots>0) && new Set(deals.map(deal=>String(deal.dealId).trim())).size===deals.length && Math.abs(deals.reduce((sum,deal)=>sum+deal.lots,0)-closed)<=1e-8;
   const nonTpExit=Array.isArray(snapshot?.deals) && snapshot.deals.length>0 &&
     snapshot.deals.every(deal=>['OUT','OUT_BY','1','3'].includes(String(deal?.entry).toUpperCase())
       && ['SL','STOP_LOSS','4','CLIENT','MOBILE','WEB','EXPERT','MANUAL','0','1','2','3'].includes(String(deal?.reason).toUpperCase()));
   if (!snapshot?.accountId || !snapshot?.serverName || !['demo','live'].includes(environment)
     || snapshot.isLive !== (environment==='live') || snapshot.isOpen!==false || String(snapshot.positionId)!==String(positionId)
-    || !nonTpExit) return null;
+    || !nonTpExit || !fullVolume || !exactDeals) return null;
   const schema=d1?'':'trading_storage.';
   const args=[String(workspaceId),String(groupId),String(legId),String(tradeAccountId),String(positionId),String(snapshot.accountId),String(snapshot.serverName),environment,`trade-account:${tradeAccountId}`];
   const values=d1?[]:args;

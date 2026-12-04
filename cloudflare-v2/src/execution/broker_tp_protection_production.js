@@ -269,8 +269,8 @@ export function createProductionBrokerTpProtectionRuntime({
       loadSourceEvent,
       recordObservation,
       reconcileActivity: (maintenance || online) ? async ({ candidate, snapshot, nowMs }) => {
-        // Dry-run is the default. It reads eligibility but never calls the DO
-        // repair endpoint or changes a position.
+        // Online shadow mode leaves the existing scheduler unchanged and only
+        // reads repair eligibility. Maintenance dry run never applies repair.
         if (online ? env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY !== 'true' : env.BROKER_ACTIVITY_RECONCILIATION_APPLY !== 'true') {
           const check = online ? persistenceRuntime?.tradeState?.checkOnlineBrokerClosureEligibility : persistenceRuntime?.tradeState?.checkBrokerActivityRepairEligibility;
           if (typeof check !== 'function') return { outcome:'BLOCKED' };
@@ -331,7 +331,7 @@ export function createProductionBrokerTpProtectionRuntime({
       const result = await runtime(env);
       if (env.TRADING_DO_SCAN_DIAGNOSTICS_ENABLED === 'true') {
         console.info(JSON.stringify({ event: 'trading_do_scan', operation: 'broker_protection',
-          scanned: result.scanned, applied: result.applied, ...(maintenance ? { reconciled: result.reconciled, repairBlocked: result.repairBlocked, repairEligible: result.repairEligible, repairUnchanged: result.repairUnchanged, repairDeferredTp: result.repairDeferredTp } : {}), ...observationStats }));
+          scanned: result.scanned, applied: result.applied, ...((maintenance || online) ? { reconciled: result.reconciled, repairBlocked: result.repairBlocked, repairEligible: result.repairEligible, repairUnchanged: result.repairUnchanged, repairDeferredTp: result.repairDeferredTp } : {}), ...observationStats }));
       }
       return result;
     } finally {

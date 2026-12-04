@@ -487,6 +487,9 @@ test('online MT5 standalone closure uses broker proof without disabling runtime 
   const snapshot={positionId:'position-1',accountId:'123',serverName:'Demo',environment:'demo',isLive:false,isOpen:false,initialLots:0.02,closedLots:0.02,deals:[{dealId:'exit',positionId:'position-1',lots:0.02,entry:'OUT',reason:'SL'}]};
   const check=()=>store.checkOnlineBrokerClosureEligibility(group.workspaceId,group.id,group.legs[0].legId,group.tradeAccountId,'position-1',snapshot);
   assert.equal((await check()).eligible,true);
+  for(const bad of [{...snapshot,closedLots:0.01},{...snapshot,deals:[{...snapshot.deals[0],lots:0.01}]},{...snapshot,deals:[{...snapshot.deals[0],reason:'TP'}]},{...snapshot,deals:[{...snapshot.deals[0],positionId:'foreign'}]}]){
+    assert.equal((await store.checkOnlineBrokerClosureEligibility(group.workspaceId,group.id,group.legs[0].legId,group.tradeAccountId,'position-1',bad)).eligible,false);
+  }
   const versioned=await store.loadGroupForRepair(group.workspaceId,group.id);
   const next={...versioned.group,status:'CLOSED',updatedAt:at,legs:[{...versioned.group.legs[0],status:'CLOSED',lots:0,closedAt:at,lastBrokerObservedAt:at,lastBrokerStatus:'CLOSURE_RECONCILED',lastBrokerSourceVersion:'FULL_BROKER_CLOSE_EVIDENCE',brokerDealIds:['exit']}]};
   const opts={expectedVersion:versioned.version,onlineRepair:{legId:group.legs[0].legId,brokerPositionId:'position-1',snapshot}};

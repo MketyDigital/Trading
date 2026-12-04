@@ -146,7 +146,8 @@ export function createBrokerTpProtectionRuntime({
           }
           // Unproven/follower-linked/TP cases retain the existing lifecycle.
           // No claim of complete online reconciliation is made for them.
-          repairBlocked++;
+          if (result?.outcome==='ELIGIBLE') repairEligible++;
+          else repairBlocked++;
         }
         // When an open-position snapshot is available, persist one combined
         // protection observation below instead of writing a redundant
