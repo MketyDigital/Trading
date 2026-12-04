@@ -394,6 +394,10 @@ export function createProductionExecutionDependencies(config = {}, overrides = {
       aliases: symbols.aliases,
       deliveryStore,
       fetchFn,
+      readConfirmedClose: (requestedAction) => readBrokerPositionCloseStatus({
+        workspaceId, account, brokerPositionId: requestedAction.brokerPositionId,
+        symbol: requestedAction.symbol, side: requestedAction.side,
+      }),
     });
     return preserveManagementBrokerIdentity(action, result);
   }
