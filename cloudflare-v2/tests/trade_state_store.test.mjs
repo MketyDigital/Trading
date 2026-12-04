@@ -243,3 +243,35 @@ test('replayed management event already audited on the group emits no second man
   }, now);
   assert.deepEqual(result, { status: 'NO_ACTION', reason: 'DUPLICATE_SOURCE_EVENT' });
 });
+
+test('identical group replay avoids a second local write but restores missing local state', async () => {
+  const storage = new MemoryStorage();
+  const persistence = new MemoryPersistence();
+  let writes = 0;
+  const put = storage.put.bind(storage);
+  storage.put = async (...args) => { writes++; return put(...args); };
+  const store = new TradeStateStore(storage, { persistence, workspaceId: 'ws1' });
+  await store.putGroup(fastGroup());
+  await store.putGroup(fastGroup());
+  assert.equal(writes, 1);
+  assert.equal(persistence.saved.length, 1);
+  await storage.delete('group:g1');
+  await store.putGroup(fastGroup());
+  assert.equal(writes, 2);
+  assert.deepEqual(await storage.get('group:g1'), fastGroup());
+});
+
+test('hydration does not rewrite identical groups but repairs changed local copies', async () => {
+  const storage = new MemoryStorage();
+  const persistence = new MemoryPersistence([fastGroup()]);
+  await storage.put('group:g1', fastGroup());
+  let writes = 0;
+  const put = storage.put.bind(storage);
+  storage.put = async (...args) => { writes++; return put(...args); };
+  await new TradeStateStore(storage, { persistence, workspaceId: 'ws1' }).listActive();
+  assert.equal(writes, 0);
+  await put('group:g1', { ...fastGroup(), updatedAt: 1 });
+  await new TradeStateStore(storage, { persistence, workspaceId: 'ws1' }).listActive();
+  assert.equal(writes, 1);
+  assert.deepEqual(await storage.get('group:g1'), fastGroup());
+});
