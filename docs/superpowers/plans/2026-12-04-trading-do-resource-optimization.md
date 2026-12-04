@@ -36,3 +36,33 @@ SELECT destination_type,status,COALESCE(failure_class,'NONE') AS failure_class,C
 ```
 
 Use Cloudflare namespace Metrics/Observability for request, duration, SQL rows read/written and instance counts over the same period. Existing read-only cloudflare-resource-audit workflow can supply aggregate analytics without invoking application endpoints. Do not infer exact billable savings from candidate counts alone.
+
+
+## Production baseline received 2026-12-04
+Owner ran aggregate D1 SELECT queries; active authority D1, epoch 1, unfenced. 3,525 legs: 2,003 FAILED, 678 CLOSED, 602 OPEN, 140 PLANNED, 56 SUPERSEDED, 25 PENDING, 17 CANCELLED, 4 SKIPPED. Eligible open monitoring candidates 597; pending candidates 25. Of 597 open candidates, 527 are at least seven days old, including 221 over 30 days; 19 pending candidates over 30 days. Across all 627 OPEN/PENDING legs: 585 ACTIVITY_CONFIRMED, 24 NEVER_OBSERVED, 7 UNRESOLVED, 5 TP_CONFIRMED, 5 FAILED, 1 CANCELLED. These are not proof of full broker closure or stale status. Two active external MTProto and one active Telegram Bot API; zero configured hosted sources in the returned inventory. Four MT5 PENDING deliveries and two RETRYABLE deliveries; no reported STATE_BINDING_PENDING; 2,746 TERMINAL failures. Never delete/close/cancel based on age or these aggregates.
+
+## Second implementation checkpoint
+- Initial exact-head CI for 6bc5d662e55c7ba3bb91016857c564a6b93acdfd passed (run 47320181420).
+- [x] PostgreSQL observation SQL now updates explicitly supplied stop_loss/take_profit including null; omitted fields remain unchanged, existing authority checks and replication journal preserved. New mock-transaction regression coverage. Intermediate CI run 47325676894 caught missing dollar-prefixed SQL placeholders; corrected in 5934d7df38c05be163485842d2a239ee128333c6; final CI still required. No real PostgreSQL cutover or live DB verification performed.
+- [x] Avoid identical local DO group writes and identical hydration writes; retain missing-state restore and differing-state repair. Existing timestamp semantics unchanged. Tests use memory storage.
+- [x] Bounded authenticated batch endpoint (1–50 items) validates exact workspace, group, account, leg and broker position; applies existing monotonic observation method sequentially and returns per-item outcomes. Caller coalesces concurrent awaited observations per workspace, default max 10 items and 5ms window, uses legacy single request for singleton, no immediate resend after ambiguous transport failure. Opt-in BROKER_OBSERVATION_BATCH_ENABLED=true; leave off until exact-head review/CI and controlled rollout.
+- [x] Aggregate scan logs opt-in TRADING_DO_SCAN_DIAGNOSTICS_ENABLED=true; no IDs/raw payloads; at most one summary per enabled scan path. Counters are attempted calls rather than billed requests.
+- [x] Hosted MTProto current source inventory confirms no configured hosted sources; existing active-provider predicate already prevents container DO calls for external sources. No hosted feature or alarm removal; stale alarm absence not independently verified.
+- [ ] Final CI including production mock batch test. No deployment or main merge.
+- [ ] Root-cause lifecycle repair: ACTIVITY_CONFIRMED can be full or partial. Stable event reservation can return an existing event; managementAuditGroup records event history before execution, and duplicate correlation can subsequently suppress management while the leg remains OPEN. Need exact reason / delivery evidence and broker truth. Preserve follower propagation and durable repair obligations; no blind status update, blanket duplicate suppression, or broker resend. Separate full and cumulative partial activity, distinguish source-state repair from follower execution, and test failure/replay and concurrent lifecycle changes before enabling any correction.
+- [ ] Remaining storage amplification: active group scans across retained historical records and full group writes for timestamp-only observation; design with authoritative-state consistency and restart coverage rather than unverified cache/index replacement. Measure real impact of conservative batching first.
+
+### Additional aggregate D1 baseline
+```sql
+SELECT status, COALESCE(last_broker_source_version,'UNKNOWN') AS reason, COUNT(*) AS legs
+FROM position_legs WHERE status IN ('OPEN','PENDING')
+AND last_broker_status IN ('ACTIVITY_CONFIRMED','TP_CONFIRMED','CANCELLED')
+GROUP BY status, reason ORDER BY legs DESC;
+
+SELECT e.processing_status, COALESCE(d.status,'NO_DELIVERY') AS delivery_status,
+COALESCE(d.failure_class,'NONE') AS failure_class, COUNT(DISTINCT e.id) AS events
+FROM trading_events e LEFT JOIN destination_deliveries d ON d.trading_event_id=e.id AND d.workspace_id=e.workspace_id
+WHERE json_valid(e.structured_payload) AND json_extract(e.structured_payload,'$.kind')='BROKER_POSITION_ACTIVITY'
+GROUP BY e.processing_status, delivery_status, failure_class ORDER BY events DESC;
+```
+Read-only queries; counts are not proof of per-leg broker state. One event may appear in several delivery categories.
