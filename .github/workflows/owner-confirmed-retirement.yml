@@ -1,0 +1,35 @@
+name: Owner confirmed historical state retirement
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 'Apply private owner-approved state-only retirement (false previews only)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: owner-historical-retirement
+  cancel-in-progress: false
+jobs:
+  retirement:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test cloudflare-v2/tests/owner_confirmed_retirement.test.mjs
+      - name: Private manifest verification and optional state-only retirement
+        env:
+          TRADING_OWNER_RETIREMENT_PLAN: ${{ secrets.TRADING_OWNER_RETIREMENT_PLAN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MKETY_HISTORY_ADMIN_SECRET: ${{ secrets.MKETY_TRADING_ADMIN_SECRET }}
+          OWNER_RETIREMENT_APPLY: ${{ inputs.apply }}
+        run: node cloudflare-v2/scripts/owner_confirmed_retirement.mjs
