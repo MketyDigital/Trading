@@ -224,12 +224,25 @@ export function createProductionBrokerTpProtectionRuntime({
 
     const depsByWorkspace = new Map();
     const accountLoadById = new Map();
-    const recordObservation = env.BROKER_OBSERVATION_BATCH_ENABLED === 'true'
-      ? createBrokerObservationBatcher({
-        sendSingle: input => applyBrokerObservation(env, input),
-        sendBatch: (workspaceId, inputs) => applyBrokerObservationBatch(env, workspaceId, inputs),
-      })
-      : input => applyBrokerObservation(env, input);
+    const observationStats = { observations: 0, singleRequests: 0, batchRequests: 0, failedRequests: 0, rejectedItems: 0 };
+    const sendSingle = async input => {
+      observationStats.singleRequests++;
+      try { return await applyBrokerObservation(env, input); }
+      catch (error) { observationStats.failedRequests++; throw error; }
+    };
+    const sendBatch = async (workspaceId, inputs) => {
+      observationStats.batchRequests++;
+      try { return await applyBrokerObservationBatch(env, workspaceId, inputs); }
+      catch (error) { observationStats.failedRequests++; throw error; }
+    };
+    const transport = env.BROKER_OBSERVATION_BATCH_ENABLED === 'true'
+      ? createBrokerObservationBatcher({ sendSingle, sendBatch }) : sendSingle;
+    const recordObservation = async input => {
+      observationStats.observations++;
+      const result = await transport(input);
+      if (['FAILED', 'MISMATCH'].includes(result?.outcome)) observationStats.rejectedItems++;
+      return result;
+    };
     const runtime = createBrokerTpProtectionRuntime({
       loadCandidates: async ({ limit, pageSeed, observationDueBefore }) => persistenceRuntime
         ? persistenceRuntime.tradeState.listBrokerTpProtectionCandidates({ pageSize: limit, pageSeed, observationDueBefore })
@@ -287,7 +300,12 @@ export function createProductionBrokerTpProtectionRuntime({
       clock,
     });
     try {
-      return await runtime(env);
+      const result = await runtime(env);
+      if (env.TRADING_DO_SCAN_DIAGNOSTICS_ENABLED === 'true') {
+        console.info(JSON.stringify({ event: 'trading_do_scan', operation: 'broker_protection',
+          scanned: result.scanned, applied: result.applied, ...observationStats }));
+      }
+      return result;
     } finally {
       await Promise.allSettled([...depsByWorkspace.values()].map(async (deps) => {
         if (typeof deps?.finalizeExecutionBatch === 'function') await deps.finalizeExecutionBatch();
