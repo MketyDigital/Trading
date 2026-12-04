@@ -190,7 +190,7 @@ export class TradeStateStore {
     const index = this.activeIndex;
     if (this.activeIndexEnabled && index.keys && !index.writing) {
       const generation = index.generation;
-      const keys = [...index.keys];
+      const keys = [...index.keys].sort();
       const groups = [];
       for (let offset = 0; offset < keys.length; offset += 100) {
         const chunk = keys.slice(offset, offset + 100);
