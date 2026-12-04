@@ -412,3 +412,14 @@ test('a broker-confirmed reconciled terminal leg cannot be reopened by a late bi
   assert.equal((await restarted.getGroup('g1')).legs[0].status,'CLOSED');
   await assert.rejects(restarted.putGroup(original),/RECONCILED_TERMINAL_LEG_CONFLICT/);
 });
+
+test('terminal persistence conflict reloads authoritative closure rather than retaining stale DO state',async()=>{
+  const original={...fastGroup(),tradeAccountId:'a1'};
+  const repaired={...original,status:'CLOSED',updatedAt:now+100,legs:[{...original.legs[0],status:'CLOSED',lots:0,closedAt:now+100,lastBrokerObservedAt:now+100,lastBrokerStatus:'CLOSURE_RECONCILED',lastBrokerSourceVersion:'FULL_BROKER_CLOSE_EVIDENCE',brokerDealIds:['exit']}]};
+  const persistence=new MemoryPersistence([repaired]),storage=new MemoryStorage();
+  await storage.put('group:g1',original);
+  persistence.saveGroup=async()=>{throw Error('RECONCILED_TERMINAL_LEG_CONFLICT');};
+  const store=new TradeStateStore(storage,{persistence,workspaceId:'ws1'});
+  await assert.rejects(store.putGroup({...original,updatedAt:now+200}),/RECONCILED_TERMINAL_LEG_CONFLICT/);
+  assert.deepEqual(await store.getGroup('g1'),repaired);
+});

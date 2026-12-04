@@ -166,7 +166,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     const event = {
       authorityEpoch: authority.authorityEpoch,
       direction: authority.kind === 'd1' ? 'd1_to_postgres' : 'postgres_to_d1',
-      idempotencyKey: `trade-state:${idFactory()}`,
+      idempotencyKey: `trade-state:${expectedVersion === null ? idFactory() : globalThis.crypto.randomUUID()}`,
       entityType: 'trade_state_group', entityId: `${rows.group.workspace_id}:${rows.group.runtime_group_id}`,
       operation: 'upsert', payload: { group: rows.group, legs: rows.legs },
     };

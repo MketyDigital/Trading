@@ -75,6 +75,7 @@ export class TradeStateNode {
     });
     this.workspaceStores = new Map();
     this.reconciliationTail = Promise.resolve();
+    this.onlineStateTail = Promise.resolve();
   }
 
   authorized(request) {
@@ -100,6 +101,17 @@ export class TradeStateNode {
 
   async fetch(request) {
     if (!this.authorized(request)) return json({ error: 'unauthorized' }, 401);
+    if (this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED !== 'true') return this.handleStateRequest(request);
+    // Online repair shares the existing workspace DO with its normal writers.
+    // Serialize only the local state RPCs, never broker or Telegram network
+    // requests. Different workspace objects remain independent.
+    const run = () => this.handleStateRequest(request);
+    const pending = this.onlineStateTail.then(run,run);
+    this.onlineStateTail = pending.catch(()=>{});
+    return pending;
+  }
+
+  async handleStateRequest(request) {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method.toUpperCase();

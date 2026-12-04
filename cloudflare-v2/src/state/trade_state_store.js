@@ -200,7 +200,19 @@ export class TradeStateStore {
     }
     const fingerprint = persistenceFingerprint(value);
     if (this.persistence && (expectedVersion !== null || this.persistedFingerprints.get(String(value.id)) !== fingerprint)) {
-      await this.persistence.saveGroup(value, { expectedVersion });
+      try {
+        await this.persistence.saveGroup(value, { expectedVersion });
+      } catch (error) {
+        // If a prior DB commit survived but its DO cache update did not, a
+        // terminal/version conflict is a signal to recover authoritative state,
+        // not to keep retrying the stale in-memory snapshot.
+        if (this.workspaceId && ['RECONCILED_TERMINAL_LEG_CONFLICT','TRADE_STATE_REPAIR_VERSION_CONFLICT'].includes(error?.message)) {
+          this.persistedFingerprints.delete(String(value.id));
+          const current = await this.persistence.loadGroup(this.workspaceId,value.id);
+          if (current) await this.putLocalGroup(key,current);
+        }
+        throw error;
+      }
       this.persistedFingerprints.set(String(value.id), fingerprint);
     }
     if (!local || persistenceFingerprint(local) !== fingerprint) {
