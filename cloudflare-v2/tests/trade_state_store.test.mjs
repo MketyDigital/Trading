@@ -349,3 +349,32 @@ test('maintenance partial close uses absolute remaining lots and never repeatedl
   assert.equal(next.group.legs[0].executedLots, 0.03);
   assert.equal((await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', { ...proof, observedAt: now + 400 })).outcome, 'UNRESOLVED');
 });
+
+test('active group index skips historical scans, shares writes across stores and recovers after restart', async () => {
+  const storage = new MemoryStorage();
+  let lists = 0;
+  const list = storage.list.bind(storage);
+  storage.list = async (...args) => { lists++; return list(...args); };
+  const get = storage.get.bind(storage);
+  storage.get = async key => Array.isArray(key)
+    ? new Map(await Promise.all(key.map(async k => [k, await get(k)]))) : get(key);
+  const store = new TradeStateStore(storage, { workspaceId: 'ws1', activeIndexEnabled: true });
+  const writer = new TradeStateStore(storage, { workspaceId: 'ws1' });
+  await store.putGroup(fastGroup());
+  await store.putGroup({ ...fastGroup(), id: 'closed', status: 'CLOSED' });
+  assert.deepEqual((await store.listActive()).map(g => g.id), ['g1']);
+  assert.deepEqual((await store.listActive()).map(g => g.id), ['g1']);
+  assert.equal(lists, 1);
+  await writer.putGroup({ ...fastGroup(), id: 'new' });
+  await writer.setGroupStatus('g1', 'CLOSED', now + 10);
+  assert.deepEqual((await store.listActive()).map(g => g.id), ['new']);
+  assert.equal(lists, 1);
+  const nextStorage = new MemoryStorage();
+  nextStorage.map = new Map(storage.map);
+  const restarted = new TradeStateStore(nextStorage, { workspaceId: 'ws1', activeIndexEnabled: true });
+  assert.deepEqual((await restarted.listActive()).map(g => g.id), ['new']);
+  // A missing indexed key triggers full recovery scan, not a stale result.
+  await storage.delete('group:new');
+  assert.deepEqual(await store.listActive(), []);
+  assert.equal(lists, 2);
+});
