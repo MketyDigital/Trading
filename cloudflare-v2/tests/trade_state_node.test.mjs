@@ -124,3 +124,28 @@ test('records broker observations through the workspace-authoritative state rout
   assert.equal(payload.group.legs[0].lastBrokerStatus, 'TP_CONFIRMED');
   assert.deepEqual(payload.group.legs[0].brokerDealIds, ['deal-1']);
 });
+
+test('bounded observation batch preserves order, isolates invalid items and rejects foreign workspace', async () => {
+  const n = node();
+  await n.fetch(req('/groups', {
+    id: 'group-1', workspaceId: 'ws1', tradeAccountId: 'account-1', status: 'OPEN',
+    legs: [{ legId: 'leg-1', status: 'OPEN', brokerPositionId: 'position-1' }],
+  }, 'secret', 'POST', 'ws1'));
+  const item = { groupId: 'group-1', legId: 'leg-1', tradeAccountId: 'account-1', brokerPositionId: 'position-1',
+    observation: { observedAt: 300, status: 'NO_CHANGE' } };
+  const path = '/broker-observations/batch';
+  assert.equal((await n.fetch(req(path, { items: [item] }, 'wrong', 'POST', 'ws1'))).status, 401);
+  assert.equal((await n.fetch(req(path, { items: [item] }))).status, 400);
+  assert.equal((await n.fetch(req(path, { items: Array(51).fill(item) }, 'secret', 'POST', 'ws1'))).status, 400);
+  const response = await n.fetch(req(path, { items: [
+    item, { ...item, brokerPositionId: 'wrong' },
+    { ...item, observation: { observedAt: 200, status: 'FAILED' } },
+    { ...item, observation: { observedAt: 400, status: 'NO_CHANGE' } },
+  ] }, 'secret', 'POST', 'ws1'));
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).results.map(x => x.outcome), ['APPLIED', 'MISMATCH', 'STALE', 'APPLIED']);
+  const foreign = await n.fetch(req(path, { items: [item] }, 'secret', 'POST', 'ws2'));
+  assert.equal((await foreign.json()).results[0].outcome, 'MISMATCH');
+  const saved = await (await n.fetch(req('/groups/group-1', undefined, 'secret', 'GET', 'ws1'))).json();
+  assert.equal(saved.legs[0].lastBrokerObservedAt, 400);
+});
