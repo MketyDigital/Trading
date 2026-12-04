@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { createTradingTradeStatePersistence } from '../src/persistence/trading_trade_state_repository.js';
 import { applyTradingTradeStateReplicationEvent } from '../src/persistence/trading_trade_state_replication.js';
+import { TradeStateNode } from '../src/state/trade_state_node.js';
 
 class SqliteD1 {
   constructor(sqlite) { this.sqlite = sqlite; this.prepared = []; }
@@ -353,5 +354,46 @@ test('maintenance candidate pages rotate past blocked candidates independently o
   assert.equal(first.length, 1);
   assert.equal(second.length, 1);
   assert.notEqual(first[0].brokerPositionId, second[0].brokerPositionId);
+  setup.sqlite.close();
+});
+
+test('D1 maintenance DO route persists exact closure and outbox without touching sibling or delivery history', async () => {
+  const setup = testStore();
+  setup.sqlite.exec(readFileSync(new URL('../db/d1-migrations/0004_account_followers.sql', import.meta.url), 'utf8'));
+  setup.sqlite.exec("UPDATE trade_accounts SET server_name='Demo' WHERE id='account-1'");
+  setup.sqlite.exec("UPDATE trading_runtime_controls SET enabled=0");
+  setup.sqlite.exec("INSERT INTO destination_deliveries(id,workspace_id,destination_type,idempotency_key,status,failure_class) VALUES ('historic','workspace-1','mt5','old-key','FAILED','TERMINAL')");
+  const store = createTradingTradeStatePersistence({ authority: setup.authority });
+  const observedAt = Date.now();
+  await store.saveGroup({ ...group, createdAt: observedAt - 10000, updatedAt: observedAt - 5000,
+    legs: [{ ...group.legs[0], executedLots: 0.02 }, { ...group.legs[0], legId: 'sibling', targetIndex: 2, brokerPositionId: 'position-2' }] });
+  const data = new Map();
+  const state = { storage: { async get(k) { return data.get(k); }, async put(k,v) { data.set(k,structuredClone(v)); },
+    async list({ prefix = '' } = {}) { return new Map([...data].filter(([k]) => k.startsWith(prefix))); } } };
+  const env = { DB: setup.binding, TRADING_STORAGE_RUNTIME_ENABLED: 'true', TRADING_STORAGE_AUTHORITY: 'd1', TRADING_STORAGE_AUTHORITY_EPOCH: '1',
+    TRADE_STATE_INTERNAL_TOKEN: 'test-only', BROKER_ACTIVITY_RECONCILIATION_MODE: 'maintenance', BROKER_ACTIVITY_RECONCILIATION_DRAINED: 'true' };
+  const proof = { tradeAccountId: group.tradeAccountId, brokerPositionId: 'position-1', observedAt,
+    snapshot: { accountId: '123', serverName: 'Demo', environment: 'demo', isLive: false, positionId: 'position-1', isOpen: false,
+      initialLots: 0.02, closedLots: 0.02, deals: [{ dealId: 'exit-1', positionId: 'position-1', lots: 0.02, entry: 'OUT', reason: 'SL' }] } };
+  const request = (token = 'test-only') => new Request('https://state.internal/groups/' + encodeURIComponent(group.id) + '/legs/' + encodeURIComponent(group.legs[0].legId) + '/reconcile-broker-activity', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-mkety-internal-token': token, 'x-mkety-workspace-id': group.workspaceId }, body: JSON.stringify(proof),
+  });
+  const disabled = new TradeStateNode(state, env);
+  assert.equal((await disabled.fetch(request())).status, 403);
+  const node = new TradeStateNode(state, { ...env, BROKER_ACTIVITY_RECONCILIATION_APPLY: 'true' });
+  assert.equal((await node.fetch(request('wrong'))).status, 401);
+  const before = setup.sqlite.prepare("SELECT COUNT(*) AS n FROM trading_replication_journal").get().n;
+  const res = await node.fetch(request());
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).outcome, 'APPLIED');
+  const saved = await store.loadGroup(group.workspaceId, group.id);
+  assert.equal(saved.status, 'OPEN');
+  assert.equal(saved.legs[0].status, 'CLOSED');
+  assert.equal(saved.legs[0].lots, 0);
+  assert.equal(saved.legs[0].executedLots, 0.02);
+  assert.equal(saved.legs[1].status, 'OPEN');
+  assert.equal(saved.legs[1].lots, 0.02);
+  assert.equal(setup.sqlite.prepare("SELECT COUNT(*) AS n FROM trading_replication_journal").get().n, before + 1);
+  assert.equal(setup.sqlite.prepare("SELECT status FROM destination_deliveries WHERE id='historic'").get().status, 'FAILED');
   setup.sqlite.close();
 });
