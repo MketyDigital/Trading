@@ -93,3 +93,18 @@ test('unindexed TP modification targets all open legs explicitly', () => {
     { legId: 'leg-3', targetIndex: 3 },
   ]);
 });
+
+test('explicit broker close and partial close do not target siblings or pending orders', () => {
+  const group = { ...openGroup(), tradeAccountId: 'acct-1' };
+  group.legs.push({ legId: 'pending', status: 'PENDING', brokerOrderId: 'o1', lots: 0.1 });
+  for (const type of ['CLOSE', 'CLOSE_ALL', 'CLOSE_PARTIAL']) {
+    const actions = buildManagementActions(group, { type, brokerPositionId: 'p2', tradeAccountId: 'acct-1', fraction: 0.5 });
+    assert.deepEqual(actions.map(a => a.legId), ['leg-2']);
+    assert.deepEqual(buildManagementActions(group, { type, brokerPositionId: 'unknown', fraction: 0.5 }), []);
+    assert.deepEqual(buildManagementActions(group, { type, brokerPositionId: 'p2', tradeAccountId: 'other', fraction: 0.5 }), []);
+  }
+  assert.deepEqual(buildManagementActions(group, { type: 'CANCEL_PENDING', brokerOrderId: 'o1' }).map(a => a.legId), ['pending']);
+  assert.equal(buildManagementActions(group, { type: 'CLOSE' }).length, 4);
+  group.legs.push({ ...group.legs[1], legId: 'duplicate' });
+  assert.deepEqual(buildManagementActions(group, { type: 'CLOSE', brokerPositionId: 'p2' }), []);
+});
