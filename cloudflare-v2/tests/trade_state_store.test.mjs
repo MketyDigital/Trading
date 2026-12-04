@@ -325,3 +325,27 @@ test('state-only closure rejects uncertain, partial, stale and mismatched eviden
   assert.equal((await store.getGroup('g1')).legs[0].status, 'OPEN');
   assert.equal((await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', proof)).group.status, 'CLOSED');
 });
+
+test('maintenance partial close uses absolute remaining lots and never repeatedly subtracts history', async () => {
+  const persistence = new MemoryPersistence();
+  const store = new TradeStateStore(new MemoryStorage(), { persistence, workspaceId: 'ws1' });
+  await store.putGroup({ ...fastGroup(), tradeAccountId: 'account-1',
+    legs: [{ ...fastGroup().legs[0], lots: 0.03, executedLots: 0.03 }] });
+  const proof = { tradeAccountId: 'account-1', brokerPositionId: 'p1', observedAt: now + 100,
+    allowPartial: true, useAuthoritativeState: true,
+    snapshot: { positionId: 'p1', isOpen: true, initialLots: 0.03, closedLots: 0.01,
+      deals: [{ dealId: 'exit-1', positionId: 'p1', lots: 0.01 }] } };
+  const first = await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', proof);
+  assert.equal(first.outcome, 'APPLIED');
+  assert.equal(first.group.legs[0].lots, 0.02);
+  assert.equal(first.group.legs[0].status, 'OPEN');
+  const writes = persistence.saved.length;
+  const replay = await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', { ...proof, observedAt: now + 200 });
+  assert.equal(replay.outcome, 'UNCHANGED');
+  assert.equal(persistence.saved.length, writes);
+  const next = await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', { ...proof, observedAt: now + 300,
+    snapshot: { ...proof.snapshot, closedLots: 0.02, deals: [...proof.snapshot.deals, { dealId: 'exit-2', positionId: 'p1', lots: 0.01 }] } });
+  assert.equal(next.group.legs[0].lots, 0.01);
+  assert.equal(next.group.legs[0].executedLots, 0.03);
+  assert.equal((await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', { ...proof, observedAt: now + 400 })).outcome, 'UNRESOLVED');
+});
