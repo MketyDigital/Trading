@@ -129,10 +129,16 @@ export function createBrokerTpProtectionRuntime({
           groupSkipped++; continue;
         }
         const detection = closeIdentityMatches ? classifyBrokerTpFill({ platform, leg: candidate, snapshot }) : { status: 'UNRESOLVED', reason: 'BROKER_CLOSE_UNAVAILABLE' };
+        const activity = closeIdentityMatches && detection.status !== 'TP_CONFIRMED'
+          ? classifyBrokerPositionActivity({ platform, leg: candidate, snapshot }) : null;
+        // A confirmed terminal activity has its own final observation below.
+        // Do not first persist the TP classifier's transient UNRESOLVED result:
+        // that doubles writes and can suppress the real evidence at equal timestamps.
+        const terminalActivity = snapshot?.isOpen === false && activity?.status === 'ACTIVITY_CONFIRMED';
         // When an open-position snapshot is available, persist one combined
         // protection observation below instead of writing a redundant
         // unresolved close-history observation first.
-        if (!(protectionEnabled && typeof readPositionStatus === 'function' && snapshot?.isOpen !== false)) {
+        if (!terminalActivity && !(protectionEnabled && typeof readPositionStatus === 'function' && snapshot?.isOpen !== false)) {
           await observe({ candidate, account, snapshot, status: detection.status, reason: detection.reason ?? null,
             dealIds: detection.dealIds ?? [], nowMs: Number(clock()) });
         }
@@ -203,8 +209,7 @@ export function createBrokerTpProtectionRuntime({
             }
           }
           if (!closeIdentityMatches) { groupSkipped++; continue; }
-          const activity = classifyBrokerPositionActivity({ platform, leg: candidate, snapshot });
-          if (activity.status === 'ACTIVITY_CONFIRMED') {
+          if (activity?.status === 'ACTIVITY_CONFIRMED') {
             await observe({ candidate, account, snapshot, status: activity.status, reason: activity.kind, dealIds: activity.dealIds, nowMs: Number(clock()) });
             if (typeof recordActivityEvent === 'function' && typeof applyActivity === 'function') {
               const sourceEvent = await loadSourceEvent(candidate);

@@ -444,17 +444,20 @@ export class VIPMembershipManager {
             for (const user of expiredUsers) {
                 try {
                     // Kick & Unban to ensure they are removed from the VIP Channel/Group and can't use expired links
-                    await this.telegramPost("banChatMember", {
+                    const ban = await this.telegramPost("banChatMember", {
                         chat_id: this.vipChatId,
                         user_id: user.telegram_id,
                         revoke_messages: false
                     });
                     
-                    await this.telegramPost("unbanChatMember", {
+                    if (ban?.ok !== true) throw new Error("VIP_BAN_NOT_CONFIRMED");
+                    const unban = await this.telegramPost("unbanChatMember", {
                         chat_id: this.vipChatId,
                         user_id: user.telegram_id,
                         only_if_banned: true
                     });
+
+                    if (unban?.ok !== true) throw new Error("VIP_UNBAN_NOT_CONFIRMED");
 
                     // Update Status in Supabase
                     if (this.vipStore) await this.vipStore.upsertMembership({ ...user, status: 'expired', updated_at: now.toISOString() });

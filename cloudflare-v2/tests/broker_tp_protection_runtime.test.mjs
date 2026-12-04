@@ -311,3 +311,17 @@ test('maintenance scan handles only observed activity; it never invokes manageme
   assert.equal(tpResult.repairDeferredTp, 1);
   assert.equal(tp.calls.applies, 0);
 });
+
+test('confirmed non-TP terminal activity writes only final evidence and preserves management dispatch', async () => {
+  const observations=[];let records=0;let applies=0;
+  const {run}=runtime({
+    readPositionCloseStatus:async()=>({...snapshot,deals:[{...snapshot.deals[0],reason:'SL'}]}),
+    recordObservation:async v=>observations.push(v),
+    recordActivityEvent:async()=>{records++;return{eventId:'close-event'};},
+    applyActivity:async()=>{applies++;return{execution:{status:'SUCCEEDED'}};},
+  });
+  const result=await run({});
+  assert.equal(result.activities,1);
+  assert.equal(records,1);assert.equal(applies,1);
+  assert.deepEqual(observations.map(x=>[x.status,x.reason]),[['ACTIVITY_CONFIRMED','STOP_LOSS']]);
+});
