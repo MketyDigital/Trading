@@ -309,7 +309,19 @@ export function buildManagementActions(group, management) {
     return expanded.flat();
   }
 
-  const openLegs = group.legs.filter((leg) => leg.status === 'OPEN' && leg.brokerPositionId);
+  const positionId = String(management?.brokerPositionId ?? management?.broker_position_id ?? management?.positionId ?? management?.position_id ?? '').trim();
+  const orderId = String(management?.brokerOrderId ?? management?.broker_order_id ?? management?.orderId ?? management?.order_id ?? '').trim();
+  const accountId = String(management?.tradeAccountId ?? management?.trade_account_id ?? management?.accountId ?? management?.account_id ?? '').trim();
+  if (accountId && String(group.tradeAccountId ?? '') !== accountId) return [];
+  // Explicit close/cancel identities are not group-wide instructions. TP
+  // protection intentionally continues to operate on the logical target cohort.
+  const scopedClose = ['CLOSE', 'CLOSE_ALL', 'CLOSE_PARTIAL', 'CANCEL_PENDING'].includes(management?.type)
+    && Boolean(positionId || orderId);
+  const scopedLegs = scopedClose ? group.legs.filter(leg =>
+    (!positionId || String(leg.brokerPositionId ?? '') === positionId)
+    && (!orderId || String(leg.brokerOrderId ?? '') === orderId)) : group.legs;
+  if (scopedClose && scopedLegs.length !== 1) return [];
+  const openLegs = scopedLegs.filter((leg) => leg.status === 'OPEN' && leg.brokerPositionId);
   if (management?.type === 'TARGET_HIT') {
     return buildTargetProtectionActions(group, management.targetIndex);
   }
@@ -428,7 +440,7 @@ export function buildManagementActions(group, management) {
     });
   }
   if (management?.type === 'CANCEL_PENDING') {
-    return group.legs
+    return scopedLegs
       .filter((leg) => String(leg?.status || '').toUpperCase() === 'PENDING' && leg.brokerOrderId)
       .map((leg) => ({
         type: 'CANCEL_PENDING',
@@ -447,7 +459,7 @@ export function buildManagementActions(group, management) {
         && !leg.brokerDealId
         && !(Number.isFinite(Number(leg.fillPrice)) && Number(leg.fillPrice) > 0);
     };
-    const pendingLegs = group.legs.filter(potentiallyPending);
+    const pendingLegs = scopedLegs.filter(potentiallyPending);
     const closeActions = openLegs
       .filter((leg) => !potentiallyPending(leg))
       .map((leg) => ({
