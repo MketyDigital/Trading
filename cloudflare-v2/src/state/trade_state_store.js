@@ -337,15 +337,15 @@ export class TradeStateStore {
     // A group created/updated after the owner snapshot is never retired:
     // an in-flight/new signal may have changed its broker binding.
     if (!Number.isFinite(group.createdAt)||!Number.isFinite(group.updatedAt)||group.createdAt>snapshotAt||group.updatedAt>snapshotAt)
-      return {outcome:'STALE',retired:0};
+      return {outcome:'STALE',retired:0,reason:'GROUP_CHANGED_AFTER_SNAPSHOT'};
     const ids=new Set(protectedTickets.map(String));
     if(ids.size!==6||[...ids].some(id=>!id.trim()||id.length>128))return {outcome:'BLOCKED',retired:0};
     const targets=new Map(manifest.map(item=>[String(item.legId),item]));
     if(targets.size!==manifest.length)return {outcome:'BLOCKED',retired:0};
     const ticketFields=['brokerPositionId','brokerOrderId','originatingOrderId'];
-    // A planned leg can represent a broker action still being bound. Defer
-    // its group rather than interfere with a concurrent signal.
-    if(group.legs.some(l=>l.status==='PLANNED'))return {outcome:'STALE',retired:0};
+    // An unrelated unbound planned sibling does not invalidate an exact
+    // historical binding. Preserve it; the delivery guard still checks the
+    // whole group for outstanding execution/binding operations.
     let retired=0;
     const legs=group.legs.map(leg=>{
       const item=targets.get(String(leg.legId));
@@ -361,13 +361,13 @@ export class TradeStateStore {
         lifecycleTrackingEnabled:false,failureCode:'OWNER_RETIRED:'+String(leg.failureCode??'')};
     });
     // All-or-nothing for one group. No partially applied stale manifest.
-    if(retired!==targets.size)return {outcome:'STALE',retired:0};
+    if(retired!==targets.size)return {outcome:'STALE',retired:0,reason:'LEG_IDENTITY_CHANGED'};
     const status=aggregateGroupStatus(legs,group.status);
     try {
-      await this.putGroup({...group,legs,status,updatedAt:Date.now()},{expectedVersion:versioned.version,ownerRetirement:true});
+      await this.putGroup({...group,legs,status,updatedAt:Date.now()},{expectedVersion:versioned.version,ownerRetirement:{snapshotAt}});
       return {outcome:'APPLIED',retired};
     } catch(error) {
-      if(['TRADE_STATE_REPAIR_VERSION_CONFLICT','RECONCILED_TERMINAL_LEG_CONFLICT'].includes(error?.message))return {outcome:'STALE',retired:0};
+      if(['TRADE_STATE_REPAIR_VERSION_CONFLICT','RECONCILED_TERMINAL_LEG_CONFLICT'].includes(error?.message))return {outcome:'STALE',retired:0,reason:error.message==='TRADE_STATE_REPAIR_VERSION_CONFLICT'?'VERSION_OR_DELIVERY_GUARD':'TERMINAL_GUARD'};
       throw error;
     }
   }

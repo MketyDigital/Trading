@@ -214,12 +214,28 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     // in flight, retryable or awaiting state binding. Existing terminal
     // delivery history is not altered.
     if(ownerRetirement && expectedVersion===null)throw Error('OWNER_RETIREMENT_VERSION_REQUIRED');
-    const retirementGuard = ownerRetirement ? {
-      sql: authority.kind==='d1'
-        ? `NOT EXISTS(SELECT 1 FROM destination_deliveries WHERE workspace_id=? AND destination_type IN ('mt5','ctrader') AND (destination_ref IS NULL OR destination_ref IN (?,?)) AND (status IN ('PENDING','RETRYABLE','UNCERTAIN','RUNNING','PROCESSING','IN_FLIGHT') OR failure_class='STATE_BINDING_PENDING'))`
-        : `NOT EXISTS(SELECT 1 FROM trading_storage.destination_deliveries WHERE workspace_id=$1 AND destination_type IN ('mt5','ctrader') AND (destination_ref IS NULL OR destination_ref IN ($2,$3)) AND (status IN ('PENDING','RETRYABLE','UNCERTAIN','RUNNING','PROCESSING','IN_FLIGHT') OR failure_class='STATE_BINDING_PENDING'))`,
-      values:[String(group.workspaceId),String(group.tradeAccountId),'trade-account:'+String(group.tradeAccountId)]
-    }:null;
+    // Scope unresolved delivery checks to the exact historical group.
+    // Unknown legacy identities block only when there is a current lease
+    // or evidence of a concurrent operation after the owner snapshot.
+    const retirementGuard = ownerRetirement ? (() => {
+      const d1=authority.kind==='d1', schema=d1?'':'trading_storage.';
+      const values=[];
+      const slot=v=>{values.push(v);return d1?'?':'$'+values.length;};
+      const workspace=slot(String(group.workspaceId)),account=slot(String(group.tradeAccountId)),ref=slot('trade-account:'+String(group.tradeAccountId));
+      const groupId=slot(String(group.id));
+      const groupExpr=d1?"json_extract(request_payload,'$.groupId')":"request_payload->>'groupId'";
+      const nowIso=slot(new Date(now()).toISOString());
+      const snapshotIso=slot(new Date(typeof ownerRetirement==='object'?ownerRetirement.snapshotAt:0).toISOString());
+      const timeExpr=column=>d1?`julianday(${column})`:column;
+      const timeParam=p=>d1?`julianday(${p})`:`${p}::timestamptz`;
+      return {values,sql:`NOT EXISTS(SELECT 1 FROM ${schema}destination_deliveries
+        WHERE workspace_id=${workspace} AND destination_type IN ('mt5','ctrader','trade_account')
+        AND (destination_ref IS NULL OR destination_ref IN (${account},${ref}))
+        AND (status IN ('PENDING','RETRYABLE','UNCERTAIN','RUNNING','PROCESSING','IN_FLIGHT') OR failure_class='STATE_BINDING_PENDING')
+        AND (${groupExpr}=${groupId} OR (COALESCE(${groupExpr},'')='' AND
+          ((lease_expires_at IS NOT NULL AND ${timeExpr('lease_expires_at')}>=${timeParam(nowIso)})
+            OR ${timeExpr('updated_at')}>${timeParam(snapshotIso)}))))`};
+    })():null;
     const event = {
       authorityEpoch: authority.authorityEpoch,
       direction: authority.kind === 'd1' ? 'd1_to_postgres' : 'postgres_to_d1',
