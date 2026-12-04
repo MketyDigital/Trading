@@ -18,6 +18,20 @@ function persistenceFingerprint(group = {}) {
   return JSON.stringify(group);
 }
 
+function reconciledTerminal(leg) {
+  return leg?.status === 'CLOSED' && leg.lastBrokerStatus === 'CLOSURE_RECONCILED'
+    && Boolean(leg.brokerPositionId) && Number(leg.lots) === 0;
+}
+
+function preservesReconciledTerminal(before, after) {
+  return reconciledTerminal(after)
+    && String(before.brokerPositionId) === String(after.brokerPositionId)
+    && before.lastBrokerObservedAt === after.lastBrokerObservedAt
+    && before.closedAt === after.closedAt
+    && before.lastBrokerSourceVersion === after.lastBrokerSourceVersion
+    && JSON.stringify(before.brokerDealIds || []) === JSON.stringify(after.brokerDealIds || []);
+}
+
 function actionTypeOf(execution = {}) {
   return String(execution?.actionType || '').trim().toUpperCase();
 }
@@ -172,13 +186,23 @@ export class TradeStateStore {
       sourceEventIds: [...new Set((group.sourceEventIds || []).map(String))],
       legs: Array.isArray(group.legs) ? group.legs.map((leg) => ({ ...leg })) : [],
     };
+    const key = groupKey(group.id);
+    const local = await this.storage.get(key);
+    // A caller may have loaded a group before an exact broker closure was
+    // reconciled. Reject that stale whole-group snapshot rather than resurrect
+    // a terminal leg. Normal unreconciled groups retain existing semantics.
+    for (const previous of local?.legs || []) {
+      if (!reconciledTerminal(previous)) continue;
+      const incoming = value.legs.find(leg => String(leg.legId) === String(previous.legId));
+      if (!preservesReconciledTerminal(previous, incoming)) {
+        throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
+      }
+    }
     const fingerprint = persistenceFingerprint(value);
     if (this.persistence && this.persistedFingerprints.get(String(value.id)) !== fingerprint) {
       await this.persistence.saveGroup(value);
       this.persistedFingerprints.set(String(value.id), fingerprint);
     }
-    const key = groupKey(group.id);
-    const local = await this.storage.get(key);
     if (!local || persistenceFingerprint(local) !== fingerprint) {
       await this.putLocalGroup(key, value);
     }
@@ -231,6 +255,14 @@ export class TradeStateStore {
     const index = (group.legs || []).findIndex((leg) => String(leg.legId) === String(legId));
     if (index < 0) throw new Error('position group leg not found');
     const currentLeg = group.legs[index];
+    // A late management result cannot reopen a proven terminal position.
+    // An attempted new OPEN against its historical leg ID is a conflict,
+    // not a successful binding of a new broker operation.
+    if (reconciledTerminal(currentLeg)) {
+      if (['MODIFY_POSITION','CLOSE_PARTIAL','CLOSE_POSITION'].includes(actionTypeOf(execution))
+        && (execution.brokerPositionId == null || String(execution.brokerPositionId) === String(currentLeg.brokerPositionId))) return group;
+      throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
+    }
     const status = executionStatus(currentLeg, execution);
     const lots = nextLegLots(currentLeg, execution);
     const patch = executionPatch(currentLeg, execution, nowMs);
@@ -570,6 +602,7 @@ export class TradeStateStore {
       throw new TypeError('valid broker observation is required');
     }
     const current = group.legs[index];
+    if (reconciledTerminal(current)) return { outcome: 'UNCHANGED', group };
     const priorObservedAt = Number(current.lastBrokerObservedAt);
     if (Number.isFinite(priorObservedAt) && observedAt < priorObservedAt) {
       return { outcome: 'STALE', group };

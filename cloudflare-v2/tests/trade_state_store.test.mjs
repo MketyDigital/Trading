@@ -380,3 +380,35 @@ test('active group index skips historical scans, shares writes across stores and
   assert.deepEqual(await store.listActive(), []);
   assert.equal(lists, 2);
 });
+
+test('a broker-confirmed reconciled terminal leg cannot be reopened by a late binding or stale whole-group save', async () => {
+  const storage = new MemoryStorage();
+  const persistence = new MemoryPersistence();
+  const store = new TradeStateStore(storage, { persistence, workspaceId: 'ws1' });
+  const original = { ...fastGroup(), tradeAccountId:'account-1', legs:[
+    { ...fastGroup().legs[0], executedLots:0.03 },
+    { legId:'leg-2', targetIndex:2, status:'OPEN', brokerPositionId:'p2', lots:0.02 }
+  ] };
+  await store.putGroup(original);
+  const proof = { tradeAccountId:'account-1', brokerPositionId:'p1', observedAt:now+100,
+    snapshot:{ positionId:'p1', isOpen:false, initialLots:0.03, closedLots:0.03,
+      deals:[{ dealId:'exit-1', positionId:'p1', lots:0.03, reason:'SL' }] } };
+  assert.equal((await store.reconcileConfirmedBrokerClosure('g1','leg-1',proof)).outcome,'APPLIED');
+  const writes=persistence.saved.length;
+  const late = await store.bindLegExecution('g1','leg-1',{actionType:'MODIFY_POSITION',stopLoss:123},now+200);
+  assert.equal(late.legs[0].status,'CLOSED');
+  assert.equal(persistence.saved.length,writes);
+  assert.equal((await store.recordBrokerObservation('g1','leg-1',{observedAt:now+300,status:'UNRESOLVED'})).outcome,'UNCHANGED');
+  assert.equal(persistence.saved.length,writes);
+  await assert.rejects(store.putGroup({...original,updatedAt:now+400}),/RECONCILED_TERMINAL_LEG_CONFLICT/);
+  assert.equal(persistence.saved.length,writes);
+  const sibling=await store.bindLegExecution('g1','leg-2',{actionType:'MODIFY_POSITION',stopLoss:123},now+500);
+  assert.equal(sibling.legs[0].status,'CLOSED');
+  assert.equal(sibling.legs[1].status,'OPEN');
+  assert.equal(sibling.legs[1].stopLoss,123);
+  assert.deepEqual(sibling.legs[0].brokerDealIds,['exit-1']);
+  assert.equal(sibling.status,'OPEN');
+  const restarted=new TradeStateStore(new MemoryStorage(),{persistence,workspaceId:'ws1'});
+  assert.equal((await restarted.getGroup('g1')).legs[0].status,'CLOSED');
+  await assert.rejects(restarted.putGroup(original),/RECONCILED_TERMINAL_LEG_CONFLICT/);
+});
