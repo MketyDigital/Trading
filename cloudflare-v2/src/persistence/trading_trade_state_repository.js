@@ -393,28 +393,38 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
   // unresolved delivery obligation in this workspace. A missing schema or
   // unavailable authority fails closed. Caller must also drain ingress and
   // consumers; these reads are not a distributed execution lock.
-  async function checkBrokerActivityRepairEligibility(workspaceId, groupId, legId, tradeAccountId, brokerPositionId) {
+  async function checkBrokerActivityRepairEligibility(workspaceId, groupId, legId, tradeAccountId, brokerPositionId, snapshot = {}) {
     await verifyTradingStorageAuthority(authority, { postgresDatabase });
     const d1 = authority.kind === 'd1';
     const schema = d1 ? '' : 'trading_storage.';
     const controls = d1 ? 'trading_runtime_controls' : 'trading_storage.runtime_controls';
-    const params = [String(workspaceId), String(groupId), String(legId), String(tradeAccountId), String(brokerPositionId)];
+    const environment = String(snapshot.environment || '').toLowerCase();
+    if (!snapshot.accountId || !snapshot.serverName || !['demo', 'live'].includes(environment)
+      || snapshot.isLive !== (environment === 'live')) return { eligible: false, reason: 'BROKER_IDENTITY_UNVERIFIED' };
+    const args = [String(workspaceId), String(groupId), String(legId), String(tradeAccountId), String(brokerPositionId),
+      String(snapshot.accountId), String(snapshot.serverName), environment];
+    const params = d1 ? [] : args;
+    const p = n => { if (d1) { params.push(args[n - 1]); return '?'; } return '$' + n; };
     const sql = `SELECT
       (SELECT COUNT(*) FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id
-        WHERE g.workspace_id=${d1?'?1':'$1'} AND g.runtime_group_id=${d1?'?2':'$2'} AND l.runtime_leg_id=${d1?'?3':'$3'}
-          AND g.trade_account_id=${d1?'?4':'$4'} AND l.broker_position_id=${d1?'?5':'$5'} AND l.status='OPEN') AS exact_binding,
+        WHERE g.workspace_id=${p(1)} AND g.runtime_group_id=${p(2)} AND l.runtime_leg_id=${p(3)}
+          AND g.trade_account_id=${p(4)} AND l.broker_position_id=${p(5)} AND l.status='OPEN') AS exact_binding,
       (SELECT COUNT(*) FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id
-        WHERE g.workspace_id=${d1?'?1':'$1'} AND g.trade_account_id=${d1?'?4':'$4'} AND l.broker_position_id=${d1?'?5':'$5'}
+        WHERE g.workspace_id=${p(1)} AND g.trade_account_id=${p(4)} AND l.broker_position_id=${p(5)}
           AND l.status IN ('OPEN','PENDING','PLANNED')) AS active_bindings,
-      (SELECT COUNT(*) FROM ${schema}trading_account_followers WHERE workspace_id=${d1?'?1':'$1'}
-        AND enabled=${d1?'1':'TRUE'} AND (parent_account_id=${d1?'?4':'$4'} OR follower_account_id=${d1?'?4':'$4'})) AS follower_links,
-      (SELECT COUNT(*) FROM ${schema}destination_deliveries WHERE workspace_id=${d1?'?1':'$1'}
+      (SELECT COUNT(*) FROM ${schema}trade_accounts WHERE workspace_id=${p(1)} AND id=${p(4)}
+        AND account_id=${p(6)} AND server_name=${p(7)} AND LOWER(environment)=${p(8)}
+        AND LOWER(platform)='mt5' AND is_active=${d1?'1':'TRUE'}) AS account_identity,
+      (SELECT COUNT(*) FROM ${schema}trading_account_followers WHERE workspace_id=${p(1)}
+        AND (parent_account_id=${p(4)} OR follower_account_id=${p(4)})) AS follower_links,
+      (SELECT COUNT(*) FROM ${schema}destination_deliveries WHERE workspace_id=${p(1)}
         AND (status IN ('PENDING','RETRYABLE','UNCERTAIN') OR failure_class='STATE_BINDING_PENDING')) AS unresolved_deliveries,
       (SELECT COUNT(*) FROM ${controls} WHERE control_key IN ('trading_access_enabled','broker_execution_enabled','live_broker_execution_enabled')
         AND enabled=${d1?'0':'FALSE'}) AS disabled_controls`;
     const row = d1 ? await authority.binding.prepare(sql).bind(...params).first()
       : (await postgresDatabase.query(sql, params)).rows?.[0];
     if (!row || Number(row.disabled_controls) !== 3) return { eligible: false, reason: 'MAINTENANCE_CONTROLS_NOT_DISABLED' };
+    if (Number(row.account_identity) !== 1) return { eligible: false, reason: 'BROKER_IDENTITY_UNVERIFIED' };
     if (Number(row.exact_binding) !== 1 || Number(row.active_bindings) !== 1) return { eligible: false, reason: 'POSITION_BINDING_NOT_UNIQUE' };
     if (Number(row.follower_links) !== 0) return { eligible: false, reason: 'FOLLOWER_REVIEW_REQUIRED' };
     if (Number(row.unresolved_deliveries) !== 0) return { eligible: false, reason: 'DELIVERY_REVIEW_REQUIRED' };
