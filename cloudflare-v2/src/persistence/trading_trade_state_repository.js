@@ -37,26 +37,75 @@ function placeholders(count, offset = 1) {
   return Array.from({ length: count }, (_, index) => `$${index + offset}`);
 }
 
-function d1UpsertStatement(binding, table, row, { id, conflict, guardValues }) {
+function d1UpsertStatement(binding, table, row, { id, conflict, guardValues, terminalGuard }) {
   const encoded = encodeD1Row(row);
   const columns = Object.keys(encoded);
   const values = columns.map(key => encoded[key]);
   const allColumns = ['id', ...columns];
   const updates = columns.filter(column => !conflict.includes(column)).map(column => `${column} = excluded.${column}`);
   const guard = `EXISTS (SELECT 1 FROM trading_storage_control WHERE singleton_id = 1 AND active_authority = 'd1' AND authority_epoch = ? AND writes_fenced = 0)`;
-  const sql = `INSERT INTO ${table} (${allColumns.join(', ')}) SELECT ?, ${columns.map(() => '?').join(', ')} WHERE ${guard} ON CONFLICT(${conflict.join(', ')}) DO UPDATE SET ${updates.join(', ')}`;
-  return binding.prepare(sql).bind(id, ...values, ...guardValues);
+  const sql = `INSERT INTO ${table} (${allColumns.join(', ')}) SELECT ?, ${columns.map(() => '?').join(', ')} WHERE ${guard} AND (${terminalGuard.sql}) ON CONFLICT(${conflict.join(', ')}) DO UPDATE SET ${updates.join(', ')}`;
+  return binding.prepare(sql).bind(id, ...values, ...guardValues, ...terminalGuard.values);
 }
 
-function d1LegUpsertStatement(binding, row, id, group, epoch) {
+function d1LegUpsertStatement(binding, row, id, group, epoch, terminalGuard) {
   const encoded = encodeD1Row(row);
   const columns = Object.keys(encoded);
   const updates = columns.filter(column => !['workspace_id', 'runtime_leg_id'].includes(column)).map(column => `${column} = excluded.${column}`);
   const sql = `INSERT INTO position_legs (id, position_group_id, ${columns.join(', ')})
     SELECT ?, (SELECT id FROM position_groups WHERE workspace_id = ? AND runtime_group_id = ?), ${columns.map(() => '?').join(', ')}
     WHERE EXISTS (SELECT 1 FROM trading_storage_control WHERE singleton_id = 1 AND active_authority = 'd1' AND authority_epoch = ? AND writes_fenced = 0)
+      AND (${terminalGuard.sql})
     ON CONFLICT(position_group_id, runtime_leg_id) DO UPDATE SET ${updates.join(', ')}`;
-  return binding.prepare(sql).bind(id, group.workspace_id, group.runtime_group_id, ...columns.map(key => encoded[key]), epoch);
+  return binding.prepare(sql).bind(id, group.workspace_id, group.runtime_group_id, ...columns.map(key => encoded[key]), epoch, ...terminalGuard.values);
+}
+
+// Guard at the authoritative database too: a DO cache may be missing or
+// stale. The same predicate protects every D1 statement in its atomic batch.
+function d1TerminalGuard(rows) {
+  return {
+    sql: `NOT EXISTS (
+      SELECT 1 FROM position_legs l JOIN position_groups g ON g.id=l.position_group_id
+      WHERE g.workspace_id=? AND g.runtime_group_id=?
+        AND l.status='CLOSED' AND l.last_broker_status='CLOSURE_RECONCILED'
+        AND NOT EXISTS (
+          SELECT 1 FROM json_each(?) incoming
+          WHERE json_extract(incoming.value,'$.runtime_leg_id')=l.runtime_leg_id
+            AND json_extract(incoming.value,'$.status')='CLOSED'
+            AND json_extract(incoming.value,'$.last_broker_status')='CLOSURE_RECONCILED'
+            AND json_extract(incoming.value,'$.broker_position_id')=l.broker_position_id
+            AND CAST(json_extract(incoming.value,'$.lots') AS REAL)=0
+            AND CAST(json_extract(incoming.value,'$.remaining_lots') AS REAL)=0
+            AND json_extract(incoming.value,'$.last_broker_observed_at') IS l.last_broker_observed_at
+            AND json_extract(incoming.value,'$.closed_at') IS l.closed_at
+            AND json_extract(incoming.value,'$.last_broker_source_version') IS l.last_broker_source_version
+            AND json(json_extract(incoming.value,'$.broker_deal_ids'))=json(l.broker_deal_ids)
+        )
+    )`,
+    values: [rows.group.workspace_id, rows.group.runtime_group_id, JSON.stringify(rows.legs)],
+  };
+}
+
+async function assertPostgresTerminalGuard(query, groupId, legs) {
+  // The group upsert already acquired its row lock in this transaction.
+  // An error rolls back the group update before any sibling leg is changed.
+  const result = await query(`SELECT runtime_leg_id, broker_position_id, last_broker_observed_at,
+    closed_at,last_broker_source_version,broker_deal_ids
+    FROM trading_storage.position_legs WHERE position_group_id=$1 AND status='CLOSED'
+      AND last_broker_status='CLOSURE_RECONCILED' FOR UPDATE`, [groupId]);
+  const stamp = v => v == null ? null : new Date(v).getTime();
+  for (const old of result.rows || []) {
+    const leg = legs.find(item => String(item.runtime_leg_id) === String(old.runtime_leg_id));
+    if (!leg || leg.status !== 'CLOSED' || leg.last_broker_status !== 'CLOSURE_RECONCILED'
+      || String(leg.broker_position_id) !== String(old.broker_position_id)
+      || Number(leg.lots) !== 0 || Number(leg.remaining_lots) !== 0
+      || stamp(leg.last_broker_observed_at) !== stamp(old.last_broker_observed_at)
+      || stamp(leg.closed_at) !== stamp(old.closed_at)
+      || leg.last_broker_source_version !== old.last_broker_source_version
+      || JSON.stringify(leg.broker_deal_ids) !== JSON.stringify(old.broker_deal_ids)) {
+      throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
+    }
+  }
 }
 
 function pgUpsertSql(table, row, conflictColumns, schema = 'trading_storage') {
@@ -112,18 +161,22 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     };
     if (authority.kind === 'd1') {
       const groupId = idFactory();
+      const terminalGuard = d1TerminalGuard(rows);
       const groupWrite = d1UpsertStatement(authority.binding, 'position_groups', rows.group, {
-        id: groupId, conflict: ['workspace_id', 'runtime_group_id'], guardValues: [authority.authorityEpoch],
+        id: groupId, conflict: ['workspace_id', 'runtime_group_id'], guardValues: [authority.authorityEpoch], terminalGuard,
       });
       const statements = [groupWrite, ...rows.legs.map((leg, index) => d1LegUpsertStatement(
-        authority.binding, leg, idFactory(), rows.group, authority.authorityEpoch,
+        authority.binding, leg, idFactory(), rows.group, authority.authorityEpoch, terminalGuard,
       ))];
-      const guardSql = `EXISTS (SELECT 1 FROM trading_storage_control WHERE singleton_id = 1 AND active_authority = 'd1' AND authority_epoch = ? AND writes_fenced = 0)`;
+      const guardSql = `EXISTS (SELECT 1 FROM trading_storage_control WHERE singleton_id = 1 AND active_authority = 'd1' AND authority_epoch = ? AND writes_fenced = 0) AND (${terminalGuard.sql})`;
       const journal = prepareD1ReplicationAppendStatements(authority.binding, event, {
-        now: () => now(), guardSql, guardValues: [authority.authorityEpoch],
+        now: () => now(), guardSql, guardValues: [authority.authorityEpoch, ...terminalGuard.values],
       });
       const results = await authority.binding.batch([...statements, ...journal.statements]);
-      if (Number(results?.[0]?.meta?.changes || 0) !== 1) throw new Error('Trading storage authority changed or write-fenced during trade-state update');
+      if (Number(results?.[0]?.meta?.changes || 0) !== 1) {
+        await verifyTradingStorageAuthority(authority, { postgresDatabase });
+        throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
+      }
     } else {
       await postgresDatabase.transaction(async query => {
         const result = await query(`SELECT active_authority, authority_epoch, writes_fenced FROM trading_storage.authority_control WHERE singleton_id = 1 FOR SHARE`);
@@ -135,6 +188,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
         const saved = await query(groupUpsert.sql, groupUpsert.values);
         const groupId = saved.rows?.[0]?.id;
         if (!groupId) throw new Error('Trade-state group upsert did not return its row id');
+        await assertPostgresTerminalGuard(query, groupId, rows.legs);
         for (const leg of rows.legs) {
           const legRow = { ...leg, position_group_id: groupId };
           delete legRow.id;
@@ -349,6 +403,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
         )
           AND runtime_leg_id = ?
           AND (last_broker_observed_at IS NULL OR last_broker_observed_at < ?)
+          AND NOT (status='CLOSED' AND COALESCE(last_broker_status,'')='CLOSURE_RECONCILED')
           AND EXISTS (
             SELECT 1 FROM trading_storage_control
             WHERE singleton_id = 1 AND active_authority = 'd1'
@@ -362,9 +417,9 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
           guardSql: `EXISTS (
             SELECT 1 FROM position_legs l JOIN position_groups g ON g.id = l.position_group_id
             WHERE g.workspace_id = ? AND g.runtime_group_id = ? AND l.runtime_leg_id = ?
-              AND l.last_broker_observed_at = ?
+              AND l.last_broker_observed_at = ? AND l.last_broker_status = ?
           )`,
-          guardValues: [String(workspaceId), String(groupId), String(legId), observedIso],
+          guardValues: [String(workspaceId), String(groupId), String(legId), observedIso, status],
         });
         statements.push(...journal.statements);
       }
@@ -409,7 +464,8 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
         FROM trading_storage.position_groups g
         WHERE l.position_group_id = g.id AND g.workspace_id = $${workspaceParam}
           AND g.runtime_group_id = $${groupParam} AND l.runtime_leg_id = $${legParam}
-          AND (l.last_broker_observed_at IS NULL OR l.last_broker_observed_at < $${observedParam})
+          AND (l.last_broker_observed_at IS NULL OR l.last_broker_observed_at < ${observedParam})
+          AND NOT (l.status='CLOSED' AND COALESCE(l.last_broker_status,'')='CLOSURE_RECONCILED')
         RETURNING l.id
       `, values);
       if (!updated.rows?.[0]?.id) return { outcome: 'STALE' };

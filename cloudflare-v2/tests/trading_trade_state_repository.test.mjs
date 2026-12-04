@@ -420,3 +420,35 @@ test('historical closure discovery is evidence-based, tenant scoped, read only a
   assert.equal(setup.sqlite.prepare("SELECT COUNT(*) AS n FROM position_legs WHERE status='OPEN'").get().n,4);
   setup.sqlite.close();
 });
+
+test('D1 authoritative terminal proof survives stale group and observation writes atomically', async () => {
+  const setup=testStore(), store=createTradingTradeStatePersistence({authority:setup.authority});
+  const at=Date.now();
+  const original={...group,updatedAt:at-1000,legs:[...group.legs,{...group.legs[0],legId:'sibling',targetIndex:2,brokerPositionId:'p2'}]};
+  await store.saveGroup(original);
+  const final={...original,updatedAt:at,legs:[{...original.legs[0],status:'CLOSED',lots:0,closedAt:at,lastBrokerObservedAt:at,lastBrokerStatus:'CLOSURE_RECONCILED',lastBrokerSourceVersion:'FULL_BROKER_CLOSE_EVIDENCE',brokerDealIds:['exit']},original.legs[1]]};
+  await store.saveGroup(final);
+  const before=setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n;
+  await assert.rejects(store.saveGroup({...original,updatedAt:at+1000,status:'CLOSED'}),/RECONCILED_TERMINAL_LEG_CONFLICT/);
+  assert.equal((await store.recordBrokerObservation(group.workspaceId,group.id,group.legs[0].legId,{observedAt:at+2000,status:'ACTIVITY_CONFIRMED',dealIds:['wrong']})).outcome,'STALE');
+  const saved=await store.loadGroup(group.workspaceId,group.id);
+  assert.equal(saved.status,'OPEN');assert.equal(saved.legs[0].status,'CLOSED');assert.equal(saved.legs[0].lots,0);assert.deepEqual(saved.legs[0].brokerDealIds,['exit']);
+  assert.equal(setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n,before);
+  await store.saveGroup({...saved,updatedAt:at+3000,legs:[saved.legs[0],{...saved.legs[1],stopLoss:159.9}]});
+  assert.equal(Number((await store.loadGroup(group.workspaceId,group.id)).legs[1].stopLoss),159.9);
+  setup.sqlite.close();
+});
+
+test('PostgreSQL stale whole-group save fails before rewriting legs or appending outbox', async () => {
+  const calls=[];
+  const db={async transaction(fn){return fn(async(sql,values)=>{calls.push(sql);
+    if(sql.includes('authority_control'))return{rows:[{active_authority:'postgres',authority_epoch:1,writes_fenced:false}]};
+    if(sql.includes('INSERT INTO trading_storage.position_groups'))return{rows:[{id:'group-db'}]};
+    if(sql.includes("last_broker_status='CLOSURE_RECONCILED' FOR UPDATE"))return{rows:[{runtime_leg_id:group.legs[0].legId,broker_position_id:'position-1',last_broker_observed_at:new Date(),closed_at:new Date(),last_broker_source_version:'FULL_BROKER_CLOSE_EVIDENCE',broker_deal_ids:['exit']}]};
+    throw Error('unexpected query');
+  });}};
+  const store=createTradingTradeStatePersistence({authority:{kind:'postgres',authorityEpoch:1},postgresDatabase:db});
+  await assert.rejects(store.saveGroup(group),/RECONCILED_TERMINAL_LEG_CONFLICT/);
+  assert.equal(calls.some(sql=>sql.includes('INSERT INTO trading_storage.position_legs')),false);
+  assert.equal(calls.some(sql=>sql.includes('INSERT INTO trading_storage.replication_journal')),false);
+});
