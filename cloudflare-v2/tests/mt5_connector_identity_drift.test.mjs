@@ -98,3 +98,36 @@ test('MT5 connector execution derives demo environment from connector isLive=fal
   assert.equal(reserveCalls, 1);
   assert.equal(completeCalls, 1);
 });
+
+test('missing MT5 position is reconciled only for an exact authenticated full-close proof', async () => {
+  const proof = { positionId: '123', accountId: '50123456', serverName: 'Broker-Demo',
+    environment: 'demo', isLive: false, isOpen: false, initialLots: 0.1, closedLots: 0.1,
+    deals: [{ dealId: 'd1', positionId: '123', lots: 0.1 }] };
+  for (const snapshot of [proof, { ...proof, accountId: 'other' }, { ...proof, isOpen: true },
+    { ...proof, closedLots: 0.05 }, { ...proof, serverName: 'other' }, null]) {
+    let commands = 0; let completed = 0; let failures = 0;
+    const fetchFn = async (_url, options = {}) => {
+      if (!options.method || options.method === 'GET') return response({
+        online: true, accountRowId: 'acct-1', identity: { accountNumber: '50123456', serverName: 'Broker-Demo', environment: 'demo' },
+      });
+      commands++;
+      return response({ ok: false, reason: 'position not found: 123' }, { ok: false, status: 409 });
+    };
+    const opts = { ...baseOptions(fetchFn, {
+      async reserve() { return { ok: true }; },
+      async complete() { completed++; },
+      async fail() { failures++; },
+    }), readConfirmedClose: async () => snapshot };
+    const run = executeMt5ConnectorAction({ type: 'CLOSE_POSITION', brokerPositionId: '123', lots: 0.1, idempotencyKey: 'close-1' }, opts);
+    if (snapshot === proof) {
+      assert.equal((await run).reconciledClosed, true);
+      assert.equal(completed, 1);
+      assert.equal(failures, 0);
+    } else {
+      await assert.rejects(run, /position not found/);
+      assert.equal(completed, 0);
+      assert.equal(failures, 1);
+    }
+    assert.equal(commands, 1);
+  }
+});
