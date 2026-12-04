@@ -14,6 +14,16 @@ const ACTIVE_LEG_COLUMNS = [
   'last_broker_snapshot_fingerprint', 'opened_at', 'closed_at', 'created_at', 'updated_at',
 ];
 
+const REPAIR_GROUP_COLUMNS = ['id','workspace_id','trade_account_id','source_event_id','correlation_key','canonical_symbol','side','order_type','entry','stop_loss','status','risk_plan','policy_snapshot','created_at','updated_at','source_instance_id','source_event_ids','thread_id','incomplete','position_mode','runtime_group_id'];
+const jsonColumns = (columns, alias) => columns.map(c=>`'${c}',${alias}.${c}`).join(',');
+const d1RepairVersionSql = `json_object('group',json_object(${jsonColumns(REPAIR_GROUP_COLUMNS,'g')}),'legs',json(COALESCE((SELECT json_group_array(json(row_json)) FROM (SELECT json_object(${jsonColumns(ACTIVE_LEG_COLUMNS,'l')}) AS row_json FROM position_legs l WHERE l.position_group_id=g.id ORDER BY l.id)), '[]')))`;
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])]));
+  return value;
+}
+function pgRepairVersion(groupRow, legs) { return JSON.stringify(canonical({group:groupRow,legs})); }
+
 function encodeD1Row(row) {
   return Object.fromEntries(Object.entries(row).map(([key, value]) => {
     if (D1_JSON_COLUMNS.has(key) && value !== null) return [key, JSON.stringify(value)];
@@ -150,7 +160,8 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
   if (!authority || !['d1', 'postgres'].includes(authority.kind)) throw new TypeError('Resolved D1 or PostgreSQL authority is required');
   if (authority.kind === 'postgres' && !postgresDatabase) throw new TypeError('Connected PostgreSQL database is required');
 
-  async function saveGroup(group) {
+  async function saveGroup(group, { expectedVersion = null } = {}) {
+    if (expectedVersion !== null && (typeof expectedVersion !== 'string' || !expectedVersion || expectedVersion.length > 250000)) throw new Error('INVALID_TRADE_STATE_REPAIR_VERSION');
     const rows = groupToPersistenceRows(group);
     const event = {
       authorityEpoch: authority.authorityEpoch,
@@ -162,18 +173,33 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     if (authority.kind === 'd1') {
       const groupId = idFactory();
       const terminalGuard = d1TerminalGuard(rows);
+      const authoritySql = `EXISTS (SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=? AND writes_fenced=0)`;
+      // For a repair, reserve the outbox mutation conditionally inside the
+      // same transaction BEFORE changing the versioned rows. A rejected
+      // version never writes any domain state or advances the sequence.
+      const claimGuard = expectedVersion === null ? null : {
+        sql: `EXISTS (SELECT 1 FROM trading_replication_journal WHERE direction=? AND authority_epoch=? AND idempotency_key=?)`,
+        values: [event.direction, authority.authorityEpoch, event.idempotencyKey],
+      };
+      const writeGuard = claimGuard || terminalGuard;
       const groupWrite = d1UpsertStatement(authority.binding, 'position_groups', rows.group, {
-        id: groupId, conflict: ['workspace_id', 'runtime_group_id'], guardValues: [authority.authorityEpoch], terminalGuard,
+        id: groupId, conflict: ['workspace_id', 'runtime_group_id'], guardValues: [authority.authorityEpoch], terminalGuard: writeGuard,
       });
       const statements = [groupWrite, ...rows.legs.map((leg, index) => d1LegUpsertStatement(
-        authority.binding, leg, idFactory(), rows.group, authority.authorityEpoch, terminalGuard,
+        authority.binding, leg, idFactory(), rows.group, authority.authorityEpoch, writeGuard,
       ))];
-      const guardSql = `EXISTS (SELECT 1 FROM trading_storage_control WHERE singleton_id = 1 AND active_authority = 'd1' AND authority_epoch = ? AND writes_fenced = 0) AND (${terminalGuard.sql})`;
+      const versionCheck = expectedVersion === null ? '' : ` AND EXISTS(SELECT 1 FROM position_groups g WHERE g.workspace_id=? AND g.runtime_group_id=? AND ${d1RepairVersionSql}=?)`;
+      const versionValues = expectedVersion === null ? [] : [rows.group.workspace_id,rows.group.runtime_group_id,expectedVersion];
+      const guardSql = `${authoritySql} AND (${terminalGuard.sql})${versionCheck}`;
       const journal = prepareD1ReplicationAppendStatements(authority.binding, event, {
-        now: () => now(), guardSql, guardValues: [authority.authorityEpoch, ...terminalGuard.values],
+        now: () => now(), guardSql, guardValues: [authority.authorityEpoch, ...terminalGuard.values, ...versionValues],
       });
-      const results = await authority.binding.batch([...statements, ...journal.statements]);
-      if (Number(results?.[0]?.meta?.changes || 0) !== 1) {
+      const results = await authority.binding.batch(claimGuard ? [...journal.statements,...statements] : [...statements,...journal.statements]);
+      if (claimGuard && Number(results?.[1]?.meta?.changes || 0) !== 1) {
+        await verifyTradingStorageAuthority(authority,{postgresDatabase});
+        throw new Error('TRADE_STATE_REPAIR_VERSION_CONFLICT');
+      }
+      if (Number(results?.[claimGuard ? 2 : 0]?.meta?.changes || 0) !== 1) {
         await verifyTradingStorageAuthority(authority, { postgresDatabase });
         throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
       }
@@ -183,6 +209,14 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
         const row = result.rows?.[0];
         if (!row || row.active_authority !== 'postgres' || Number(row.authority_epoch) !== Number(authority.authorityEpoch) || row.writes_fenced !== false) {
           throw new Error('Trading storage authority changed or is fenced during trade-state update');
+        }
+        if (expectedVersion !== null) {
+          const current = (await query(`SELECT to_jsonb(g) AS raw_group FROM trading_storage.position_groups g
+            WHERE workspace_id=$1 AND runtime_group_id=$2 FOR UPDATE`,[rows.group.workspace_id,rows.group.runtime_group_id])).rows?.[0]?.raw_group;
+          if (!current) throw new Error('TRADE_STATE_REPAIR_VERSION_CONFLICT');
+          const currentLegs = (await query(`SELECT to_jsonb(l) AS raw_leg FROM trading_storage.position_legs l
+            WHERE position_group_id=$1 ORDER BY id FOR UPDATE`,[current.id])).rows?.map(r=>r.raw_leg) || [];
+          if (pgRepairVersion(current,currentLegs) !== expectedVersion) throw new Error('TRADE_STATE_REPAIR_VERSION_CONFLICT');
         }
         const groupUpsert = pgUpsertSql('position_groups', rows.group, ['workspace_id', 'runtime_group_id']);
         const saved = await query(groupUpsert.sql, groupUpsert.values);
@@ -210,6 +244,25 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     }
     const result = await postgresDatabase.query(`SELECT g.*, COALESCE(jsonb_agg(to_jsonb(l) ORDER BY l.target_index) FILTER (WHERE l.id IS NOT NULL), '[]'::jsonb) AS position_legs FROM trading_storage.position_groups g LEFT JOIN trading_storage.position_legs l ON l.position_group_id = g.id WHERE g.workspace_id = $1 AND (g.runtime_group_id = $2 OR g.id::text = $2) GROUP BY g.id ORDER BY CASE WHEN g.runtime_group_id = $2 THEN 0 ELSE 1 END LIMIT 1`, [String(workspaceId), String(groupId)]);
     return result.rows?.[0] ? persistenceRowsToGroup(result.rows[0]) : null;
+  }
+
+  // Coherent, read-only group and version snapshot for conditional repair.
+  // No ordinary trading reads use this extra version representation.
+  async function loadGroupForRepair(workspaceId, groupId) {
+    await verifyTradingStorageAuthority(authority,{postgresDatabase});
+    if (authority.kind === 'd1') {
+      const row=await authority.binding.prepare(`SELECT ${d1RepairVersionSql} AS version FROM position_groups g
+        WHERE g.workspace_id=? AND g.runtime_group_id=? LIMIT 1`).bind(String(workspaceId),String(groupId)).first();
+      if(!row?.version)return null;
+      const parsed=JSON.parse(row.version);
+      return {group:persistenceRowsToGroup({...decodeD1Row(parsed.group),position_legs:parsed.legs.map(decodeD1Row)}),version:row.version};
+    }
+    const row=(await postgresDatabase.query(`SELECT to_jsonb(g) AS raw_group,
+      COALESCE(jsonb_agg(to_jsonb(l) ORDER BY l.id) FILTER (WHERE l.id IS NOT NULL),'[]'::jsonb) AS raw_legs
+      FROM trading_storage.position_groups g LEFT JOIN trading_storage.position_legs l ON l.position_group_id=g.id
+      WHERE g.workspace_id=$1 AND g.runtime_group_id=$2 GROUP BY g.id LIMIT 1`,[String(workspaceId),String(groupId)])).rows?.[0];
+    if(!row?.raw_group)return null;
+    return {group:persistenceRowsToGroup({...row.raw_group,position_legs:row.raw_legs}),version:pgRepairVersion(row.raw_group,row.raw_legs)};
   }
 
   async function loadActive(workspaceId) {
@@ -517,5 +570,5 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     return { eligible: true };
   }
 
-  return { saveGroup, loadGroup, loadActive, listPendingOrderLifecycles, hasSourceEventGroup, listBrokerTpProtectionCandidates, recordBrokerObservation, checkBrokerActivityRepairEligibility, listHistoricalClosureCandidates };
+  return { saveGroup, loadGroup, loadGroupForRepair, loadActive, listPendingOrderLifecycles, hasSourceEventGroup, listBrokerTpProtectionCandidates, recordBrokerObservation, checkBrokerActivityRepairEligibility, listHistoricalClosureCandidates };
 }

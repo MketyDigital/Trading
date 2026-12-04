@@ -452,3 +452,24 @@ test('PostgreSQL stale whole-group save fails before rewriting legs or appending
   assert.equal(calls.some(sql=>sql.includes('INSERT INTO trading_storage.position_legs')),false);
   assert.equal(calls.some(sql=>sql.includes('INSERT INTO trading_storage.replication_journal')),false);
 });
+
+test('conditional D1 repair detects sibling observation changes and leaves journal and state unchanged',async()=>{
+  const setup=testStore(),store=createTradingTradeStatePersistence({authority:setup.authority});
+  const at=Date.now();
+  await store.saveGroup({...group,updatedAt:at-1000,legs:[...group.legs,{...group.legs[0],legId:'sibling',targetIndex:2,brokerPositionId:'p2'}]});
+  const snapshot=await store.loadGroupForRepair(group.workspaceId,group.id);
+  assert.equal(snapshot.group.legs.length,2);
+  const close=g=>({...g,updatedAt:at+1000,legs:g.legs.map((l,i)=>i?l:{...l,status:'CLOSED',lots:0,closedAt:at+1000,lastBrokerObservedAt:at+1000,lastBrokerStatus:'CLOSURE_RECONCILED',lastBrokerSourceVersion:'FULL_BROKER_CLOSE_EVIDENCE',brokerDealIds:['exit']})});
+  await store.recordBrokerObservation(group.workspaceId,group.id,'sibling',{observedAt:at,status:'NO_CHANGE',snapshotFingerprint:'p2'});
+  const before=setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n;
+  await assert.rejects(store.saveGroup(close(snapshot.group),{expectedVersion:snapshot.version}),/TRADE_STATE_REPAIR_VERSION_CONFLICT/);
+  assert.equal((await store.loadGroup(group.workspaceId,group.id)).legs[0].status,'OPEN');
+  assert.equal(setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n,before);
+  const fresh=await store.loadGroupForRepair(group.workspaceId,group.id);
+  await store.saveGroup(close(fresh.group),{expectedVersion:fresh.version});
+  const saved=await store.loadGroup(group.workspaceId,group.id);
+  assert.equal(saved.legs[0].status,'CLOSED');assert.equal(saved.legs[1].lastBrokerSnapshotFingerprint,'p2');
+  assert.equal(setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n,before+1);
+  await assert.rejects(store.saveGroup(close(fresh.group),{expectedVersion:fresh.version}),/TRADE_STATE_REPAIR_VERSION_CONFLICT/);
+  setup.sqlite.close();
+});

@@ -33,8 +33,8 @@ async function withTradingPersistence(env, method, ...args) {
 
 function lazyPersistence(promise, env = {}) {
   return {
-    async saveGroup(group) {
-      if (storageRuntimeEnabled(env)) return withTradingPersistence(env, 'saveGroup', group);
+    async saveGroup(group, options) {
+      if (storageRuntimeEnabled(env)) return withTradingPersistence(env, 'saveGroup', group, options);
       const persistence = await promise;
       return persistence ? persistence.saveGroup(group) : group;
     },
@@ -42,6 +42,10 @@ function lazyPersistence(promise, env = {}) {
       if (storageRuntimeEnabled(env)) return withTradingPersistence(env, 'loadGroup', workspaceId, groupId);
       const persistence = await promise;
       return persistence ? persistence.loadGroup(workspaceId, groupId) : null;
+    },
+    async loadGroupForRepair(workspaceId, groupId) {
+      if (storageRuntimeEnabled(env)) return withTradingPersistence(env, 'loadGroupForRepair', workspaceId, groupId);
+      return null;
     },
     async loadActive(workspaceId) {
       if (storageRuntimeEnabled(env)) return withTradingPersistence(env, 'loadActive', workspaceId);

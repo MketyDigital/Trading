@@ -176,7 +176,7 @@ export class TradeStateStore {
     return recovered;
   }
 
-  async putGroup(group) {
+  async putGroup(group, { expectedVersion = null } = {}) {
     if (!group?.id) throw new TypeError('group id is required');
     if (this.workspaceId && group?.workspaceId && String(group.workspaceId) !== this.workspaceId) {
       throw new Error('trade state store workspace mismatch');
@@ -199,8 +199,8 @@ export class TradeStateStore {
       }
     }
     const fingerprint = persistenceFingerprint(value);
-    if (this.persistence && this.persistedFingerprints.get(String(value.id)) !== fingerprint) {
-      await this.persistence.saveGroup(value);
+    if (this.persistence && (expectedVersion !== null || this.persistedFingerprints.get(String(value.id)) !== fingerprint)) {
+      await this.persistence.saveGroup(value, { expectedVersion });
       this.persistedFingerprints.set(String(value.id), fingerprint);
     }
     if (!local || persistenceFingerprint(local) !== fingerprint) {
@@ -302,9 +302,14 @@ export class TradeStateStore {
   } = {}) {
     // Maintenance repair reads the current authority rather than a stale DO
     // cache. Normal state callers retain the existing local recovery path.
-    const group = useAuthoritativeState
+    const versioned = useAuthoritativeState && typeof this.persistence?.loadGroupForRepair === 'function'
+      ? await this.persistence.loadGroupForRepair(this.workspaceId,groupId) : null;
+    const group = versioned?.group ?? (useAuthoritativeState
       ? await this.persistence?.loadGroup(this.workspaceId, groupId)
-      : await this.getGroup(groupId);
+      : await this.getGroup(groupId));
+    if (useAuthoritativeState && typeof this.persistence?.loadGroupForRepair === 'function' && !versioned?.version) {
+      return { outcome:'STALE', group:group || null };
+    }
     if (!group) return { outcome: 'NOT_FOUND', group: null };
     if (!this.workspaceId || String(group.workspaceId) !== this.workspaceId
       || !tradeAccountId || String(group.tradeAccountId) !== String(tradeAccountId)
@@ -360,7 +365,12 @@ export class TradeStateStore {
       updatedAt: observedAt,
     };
     next.status = aggregateGroupStatus(next.legs, group.status);
-    return { outcome: 'APPLIED', group: await this.putGroup(next) };
+    try {
+      return { outcome: 'APPLIED', group: await this.putGroup(next, { expectedVersion: versioned?.version ?? null }) };
+    } catch (error) {
+      if (error?.message === 'TRADE_STATE_REPAIR_VERSION_CONFLICT') return { outcome:'STALE',group };
+      throw error;
+    }
   }
 
   async reconcilePendingOrderSnapshot(groupId, logicalLegId, {
