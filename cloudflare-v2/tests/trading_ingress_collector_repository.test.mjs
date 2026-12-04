@@ -3,3 +3,17 @@ class D1{constructor(sqlite){this.sqlite=sqlite;}prepare(sql){const s={sql,v:[]}
 function setup(){const sqlite=new DatabaseSync(':memory:');for(const f of['0001_trading_storage_replication.sql','0002_trading_domain_schema.sql'])sqlite.exec(readFileSync(new URL(`../db/d1-migrations/${f}`,import.meta.url),'utf8'));sqlite.prepare('UPDATE trading_storage_control SET writes_fenced=0 WHERE singleton_id=1').run();let n=0;const binding=new D1(sqlite),authority={kind:'d1',binding,authorityEpoch:1};return{sqlite,binding,repo:createTradingIngressCollectorRepository({authority,idFactory:()=>`collector-${++n}`,now:()=> '2026-10-17T00:00:00.000Z'})};}
 test('collector credentials are hash-only, writes are fenced, and last-seen updates are throttled',async()=>{const s=setup();const c=await s.repo.create({collector_name:'Bridge',token_hash:'sha256:abc',metadata:{source:'test'}});assert.equal(c.token_hash,'sha256:abc');assert.equal((await s.repo.getByTokenHash('sha256:abc')).id,c.id);await s.repo.markSeen(c.id,'2026-10-17T00:00:10.000Z');await s.repo.markSeen(c.id,'2026-10-17T00:01:00.000Z');assert.equal(s.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n,2);assert.equal(s.sqlite.prepare('SELECT last_seen_at FROM trading_ingress_collectors WHERE id=?').get(c.id).last_seen_at,'2026-10-17T00:00:10.000Z');await assert.rejects(()=>s.repo.create({collector_name:'Bad',token_hash:'x',metadata:{apiKey:'secret'}}),/Sensitive/);s.sqlite.close();});
 test('collector records replicate safely to passive D1 without an outbox echo',async()=>{const s=setup();const c=await s.repo.create({collector_name:'Bridge',token_hash:'hash'});const e=s.sqlite.prepare("SELECT authority_epoch,idempotency_key,entity_type,entity_id,operation,payload_json FROM trading_replication_journal WHERE entity_type='trading_ingress_collector'").get();s.sqlite.prepare("UPDATE trading_storage_control SET active_authority='postgres' WHERE singleton_id=1").run();await applyTradingReplicationEvent({direction:'postgres_to_d1',authorityEpoch:e.authority_epoch,idempotencyKey:e.idempotency_key,entityType:e.entity_type,entityId:e.entity_id,operation:e.operation,payload:JSON.parse(e.payload_json)},{targetAuthority:{kind:'d1',binding:s.binding,authorityEpoch:1}});assert.equal(s.sqlite.prepare('SELECT token_hash FROM trading_ingress_collectors WHERE id=?').get(c.id).token_hash,'hash');assert.equal(s.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n,1);s.sqlite.close();});
+
+test('recent authenticated collector heartbeat avoids a redundant read, but a due heartbeat reloads authority',async()=>{
+ const s=setup(),c=await s.repo.create({collector_name:'Bridge',token_hash:'hash'});
+ await s.repo.markSeen(c.id,'2026-10-17T00:00:10.000Z');
+ const observed=await s.repo.getByTokenHash('hash');
+ let reads=0;const get=s.repo.get.bind(s.repo);s.repo.get=async(...args)=>{reads++;return get(...args);};
+ await s.repo.markSeen(c.id,'2026-10-17T00:01:00.000Z',{observedCollector:observed});
+ assert.equal(reads,0);
+ await s.repo.markSeen(c.id,'2026-10-17T00:06:00.000Z',{observedCollector:observed});
+ assert.ok(reads>0);
+ assert.equal(s.sqlite.prepare('SELECT last_seen_at FROM trading_ingress_collectors WHERE id=?').get(c.id).last_seen_at,'2026-10-17T00:06:00.000Z');
+ assert.equal(s.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n,3);
+ s.sqlite.close();
+});
