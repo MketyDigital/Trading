@@ -4,7 +4,9 @@ import { TradeStateStore, TradeStateCoordinator } from '../src/state/trade_state
 
 class MemoryStorage {
   constructor() { this.map = new Map(); }
-  async get(key) { return this.map.get(key); }
+  // Durable Object storage returns structured-cloned values, not references
+  // into its persisted map. Mirror that contract in the test double.
+  async get(key) { return structuredClone(this.map.get(key)); }
   async put(key, value) { this.map.set(key, structuredClone(value)); }
   async delete(key) { return this.map.delete(key); }
   async list({ prefix = '' } = {}) { return new Map([...this.map].filter(([key]) => key.startsWith(prefix))); }
