@@ -23,7 +23,7 @@ BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY = "false"
 # Temporary owner-only cleanup, no cron and no execution dispatch.
 BROKER_ACTIVITY_HISTORICAL_REPAIR_ENABLED = "false"
 # Explicit temporary owner-authorized state-only retirement. No scheduled apply.
-OWNER_STATE_RETIREMENT_ENABLED = "true"
+OWNER_STATE_RETIREMENT_ENABLED = "false"
 PENDING_ORDER_LIFECYCLE_LIVE_SYNC_ENABLED = "true"
 PENDING_ORDER_LIFECYCLE_LIVE_SYNC_AFTER = "2026-10-10T17:25:00Z"
 TRADING_MAINTENANCE_INTERVAL_MINUTES = "5"
