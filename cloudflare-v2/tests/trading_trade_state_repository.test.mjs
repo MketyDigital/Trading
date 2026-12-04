@@ -203,6 +203,7 @@ function postgresStore({ failJournal = false } = {}) {
       const result = await work(async (sql, values = []) => {
         calls.push({ sql, values, tx: true });
         if (sql.includes('FROM trading_storage.authority_control')) return { rows: [{ active_authority: 'postgres', authority_epoch: 1, writes_fenced: false }] };
+        if (sql.includes('UPDATE trading_storage.position_legs l SET')) return { rows: [{ id: 'leg-id' }] };
         if (sql.includes('INSERT INTO trading_storage.position_groups')) return { rows: [{ id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }] };
         if (sql.includes('SELECT last_sequence')) return { rows: [{ last_sequence: 0 }] };
         if (sql.includes('SELECT direction, authority_epoch AS')) return { rows: [] };
@@ -288,4 +289,29 @@ test('D1-origin trade state events apply in one transaction to the passive Postg
   assert.ok(calls.some(call => call.sql.includes('INSERT INTO trading_storage.position_groups')));
   assert.ok(calls.some(call => call.sql.includes('INSERT INTO trading_storage.position_legs')));
   assert.ok(!calls.some(call => call.sql.includes('replication_journal')));
+});
+
+test('PostgreSQL observation writes explicit SL/TP changes and mirrors the same patch in the outbox', async () => {
+  const setup = postgresStore();
+  const store = createTradingTradeStatePersistence({ authority: setup.authority, postgresDatabase: setup.db });
+  for (const observation of [
+    { stopLoss: 1.105 },
+    { takeProfit: null },
+    { stopLoss: null, takeProfit: 1.125, dealIds: ['deal-1'] },
+  ]) {
+    setup.calls.length = 0;
+    const result = await store.recordBrokerObservation(group.workspaceId, group.id, group.legs[0].legId, {
+      observedAt: 1_770_000_000_000, status: 'PROTECTION_SYNCED', ...observation,
+    });
+    assert.deepEqual(result, { outcome: 'APPLIED' });
+    const update = setup.calls.find(call => call.sql.includes('UPDATE trading_storage.position_legs l SET'));
+    assert.ok(update?.tx);
+    for (const [field, key] of [['stop_loss', 'stopLoss'], ['take_profit', 'takeProfit']]) {
+      const match = update.sql.match(new RegExp(field + ' = \\$([0-9]+)'));
+      assert.equal(Boolean(match), Object.hasOwn(observation, key));
+      if (match) assert.equal(update.values[Number(match[1]) - 1], observation[key]);
+    }
+    assert.deepEqual(update.values.slice(-4), [group.workspaceId, group.id, group.legs[0].legId, '2026-02-02T02:40:00.000Z']);
+    assert.ok(setup.calls.some(call => call.tx && call.sql.includes('INSERT INTO trading_storage.replication_journal')));
+  }
 });
