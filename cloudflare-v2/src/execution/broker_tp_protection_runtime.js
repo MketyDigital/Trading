@@ -46,6 +46,7 @@ export function createBrokerTpProtectionRuntime({
   recordProtectionEvent = null,
   applyProtectionChange = null,
   recordObservation = null,
+  reconcileActivity = null,
   maxCandidates = 50,
   clock = Date.now,
 } = {}) {
@@ -54,6 +55,10 @@ export function createBrokerTpProtectionRuntime({
   }
   return async function run(env = {}) {
     if (env.BROKER_TP_PROTECTION_ENABLED === 'false') return { status: 'disabled', scanned: 0, confirmed: 0, applied: 0, skipped: 0 };
+    const maintenance = env.BROKER_ACTIVITY_RECONCILIATION_MODE === 'maintenance';
+    if (maintenance && (env.BROKER_ACTIVITY_RECONCILIATION_DRAINED !== 'true' || typeof reconcileActivity !== 'function')) {
+      return { status: 'blocked', reason: 'MAINTENANCE_RECONCILIATION_NOT_READY', scanned: 0, applied: 0 };
+    }
     const minute = Math.floor(Number(clock()) / 60000);
     const protectionEnabled = env.BROKER_POSITION_PROTECTION_SYNC_ENABLED !== 'false';
     // One minute is the hard lower bound. This is only a re-observation
@@ -61,7 +66,7 @@ export function createBrokerTpProtectionRuntime({
     // timeout; older legs remain due until they are successfully observed.
     const observationIntervalMs = Math.max(60_000, Number(env.BROKER_POSITION_SNAPSHOT_INTERVAL_MS) || 60_000);
     const observationDueBefore = new Date(Number(clock()) - observationIntervalMs).toISOString();
-    const loadedCandidates = await loadCandidates({ limit: maxCandidates, pageSeed: minute, observationDueBefore });
+    const loadedCandidates = await loadCandidates({ limit: maxCandidates, pageSeed: minute, observationDueBefore, ...(maintenance ? { repairMode: true } : {}) });
     const candidatePool = (Array.isArray(loadedCandidates) ? loadedCandidates : []).sort((a, b) =>
       text(a.workspaceId).localeCompare(text(b.workspaceId))
       || text(a.tradeAccountId).localeCompare(text(b.tradeAccountId))
@@ -81,12 +86,13 @@ export function createBrokerTpProtectionRuntime({
       groups.get(key).push(candidate);
     }
     let confirmed = 0; let applied = 0; let activities = 0; let protections = 0; let skipped = 0; let failed = 0;
+    let reconciled = 0; let repairBlocked = 0; let repairUnchanged = 0; let repairDeferredTp = 0;
     const observe = async (details) => {
       if (typeof recordObservation !== 'function') return;
       try { await recordObservation(details); } catch {}
     };
     const groupBatches = [...groups.values()];
-    const concurrency = 5;
+    const concurrency = maintenance ? 1 : 5;
     for (let offset = 0; offset < groupBatches.length; offset += concurrency) {
       const results = await Promise.all(groupBatches.slice(offset, offset + concurrency).map(async (batch) => {
         let groupConfirmed = 0; let groupApplied = 0; let groupSkipped = 0; let groupFailed = 0;
@@ -95,12 +101,27 @@ export function createBrokerTpProtectionRuntime({
         const account = await loadAccount(candidate.workspaceId, candidate.tradeAccountId);
         if (!account || text(account.workspace_id ?? account.workspaceId) !== candidate.workspaceId
           || text(account.id ?? account.accountId) !== candidate.tradeAccountId
-          || !isTrue(account.is_active ?? account.isActive) || !isTrue(account.execution_enabled ?? account.executionEnabled)) { groupSkipped++; continue; }
+          || !isTrue(account.is_active ?? account.isActive) || (!maintenance && !isTrue(account.execution_enabled ?? account.executionEnabled))) { groupSkipped++; continue; }
         const platform = accountPlatform(account);
         const environment = accountEnvironment(account);
         if (!['mt5', 'ctrader'].includes(platform) || !['demo', 'live'].includes(environment)) { groupSkipped++; continue; }
         const snapshot = await readPositionCloseStatus({ account, candidate, nowMs: Number(clock()) });
         const closeIdentityMatches = identityMatches(account, candidate, snapshot);
+        if (maintenance) {
+          // Never enter the broker management pipeline in repair mode.
+          if (!closeIdentityMatches) { repairBlocked++; groupSkipped++; continue; }
+          const detection = classifyBrokerTpFill({ platform, leg: candidate, snapshot });
+          const activity = classifyBrokerPositionActivity({ platform, leg: candidate, snapshot });
+          if (detection.status === 'TP_CONFIRMED' || String(activity.kind || '').includes('TAKE_PROFIT')) {
+            repairDeferredTp++; groupSkipped++; continue;
+          }
+          if (activity.status !== 'ACTIVITY_CONFIRMED') { repairBlocked++; groupSkipped++; continue; }
+          const result = await reconcileActivity({ candidate, account, snapshot, nowMs: Number(clock()) });
+          if (result?.outcome === 'APPLIED') { reconciled++; groupApplied++; }
+          else if (result?.outcome === 'UNCHANGED') { repairUnchanged++; }
+          else { repairBlocked++; groupSkipped++; }
+          continue;
+        }
         const canUsePositionStatus = protectionEnabled && typeof readPositionStatus === 'function' && snapshot?.isOpen !== false;
         if (!closeIdentityMatches && !canUsePositionStatus) {
           await observe({ candidate, account, snapshot, status: 'UNRESOLVED', reason: 'BROKER_SNAPSHOT_IDENTITY_MISMATCH', nowMs: Number(clock()) });
@@ -208,7 +229,7 @@ export function createBrokerTpProtectionRuntime({
         if (outcome?.execution?.status === 'SUCCEEDED' || outcome?.simulation?.status === 'SIMULATED') groupApplied++;
         else groupSkipped++;
       } catch (error) {
-        await observe({ candidate, status: 'FAILED', reason: text(error?.code) || 'BROKER_TP_SCAN_FAILED', nowMs: Number(clock()) });
+        if (!maintenance) await observe({ candidate, status: 'FAILED', reason: text(error?.code) || 'BROKER_TP_SCAN_FAILED', nowMs: Number(clock()) });
         groupFailed++;
       }
         }
@@ -218,6 +239,6 @@ export function createBrokerTpProtectionRuntime({
         confirmed += result.confirmed; applied += result.applied; skipped += result.skipped; failed += result.failed;
       }
     }
-    return { status: failed ? (confirmed || activities || protections ? 'partial' : 'failed') : 'ok', scanned: candidates.length, confirmed, ...(activities ? { activities } : {}), ...(protections ? { protections } : {}), applied, skipped, failed };
+    return { status: failed ? (confirmed || activities || protections ? 'partial' : 'failed') : 'ok', scanned: candidates.length, confirmed, ...(activities ? { activities } : {}), ...(protections ? { protections } : {}), applied, skipped, failed, ...(maintenance ? { reconciled, repairBlocked, repairUnchanged, repairDeferredTp } : {}) };
   };
 }
