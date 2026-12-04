@@ -64,7 +64,8 @@ export class TradeStateNode {
     this.env = env;
     const persistencePromise = Promise.resolve(null);
     this.persistence = lazyPersistence(persistencePromise, env);
-    this.store = new TradeStateStore(state.storage, { persistence: this.persistence });
+    this.activeIndexEnabled = env.TRADE_STATE_ACTIVE_INDEX_ENABLED === 'true';
+    this.store = new TradeStateStore(state.storage, { persistence: this.persistence, activeIndexEnabled: this.activeIndexEnabled });
     this.coordinator = new TradeStateCoordinator(this.store, {
       correlationWindowMs: Number(env.TRADE_CORRELATION_WINDOW_MS || 120000),
     });
@@ -82,7 +83,7 @@ export class TradeStateNode {
     const id = String(workspaceId || '').trim();
     if (!id) return { store: this.store, coordinator: this.coordinator };
     if (!this.workspaceStores.has(id)) {
-      const store = new TradeStateStore(this.state.storage, { persistence: this.persistence, workspaceId: id });
+      const store = new TradeStateStore(this.state.storage, { persistence: this.persistence, workspaceId: id, activeIndexEnabled: this.activeIndexEnabled });
       this.workspaceStores.set(id, {
         store,
         coordinator: new TradeStateCoordinator(store, {
