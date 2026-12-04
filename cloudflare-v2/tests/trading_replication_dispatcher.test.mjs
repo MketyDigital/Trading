@@ -15,6 +15,6 @@ test('dispatcher sends broker observation events to the existing exact-leg appli
   const result=await applyTradingReplicationEvent(event,{targetAuthority:s.targetAuthority});
   assert.equal(result.observation,true);
   const row=s.sqlite.prepare("SELECT last_broker_status,stop_loss FROM position_legs WHERE runtime_leg_id='leg'").get();
-  assert.equal(row.last_broker_status,'ACTIVITY_CONFIRMED');assert.equal(row.stop_loss,1.05);
+  assert.equal(row.last_broker_status,'ACTIVITY_CONFIRMED');assert.equal(Number(row.stop_loss),1.05);
  }finally{s.sqlite.close();}
 });
