@@ -346,13 +346,13 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
         'last_broker_observed_at = $1', 'last_broker_source_version = $2',
         'last_broker_status = $3', 'last_broker_snapshot_fingerprint = $4',
       ];
-      if (dealIds.length) { values.push(JSON.stringify(dealIds)); assignments.push(`broker_deal_ids = ${values.length}::jsonb`); }
+      if (dealIds.length) { values.push(JSON.stringify(dealIds)); assignments.push(`broker_deal_ids = $${values.length}::jsonb`); }
       // Match the D1 patch exactly: omission preserves the sibling value,
       // while an explicitly supplied null removes that protection.
       for (const field of ['stop_loss', 'take_profit']) {
         if (!Object.hasOwn(patch, field)) continue;
         values.push(patch[field]);
-        assignments.push(`${field} = ${values.length}`);
+        assignments.push(`${field} = $${values.length}`);
       }
       const workspaceParam = values.length + 1;
       const groupParam = values.length + 2;
