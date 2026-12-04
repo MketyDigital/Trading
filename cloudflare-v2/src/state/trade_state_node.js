@@ -69,6 +69,7 @@ export class TradeStateNode {
       correlationWindowMs: Number(env.TRADE_CORRELATION_WINDOW_MS || 120000),
     });
     this.workspaceStores = new Map();
+    this.reconciliationTail = Promise.resolve();
   }
 
   authorized(request) {
@@ -133,14 +134,27 @@ export class TradeStateNode {
       if (!payload?.tradeAccountId || !payload?.brokerPositionId || !payload?.snapshot) return json({ error: 'closure evidence required' }, 400);
       const groupId = decodeURIComponent(activityRepairMatch[1]);
       const legId = decodeURIComponent(activityRepairMatch[2]);
-      const eligibility = await withTradingPersistence(this.env, 'checkBrokerActivityRepairEligibility',
-        headerWorkspaceId, groupId, legId, payload.tradeAccountId, payload.brokerPositionId);
-      if (!eligibility?.eligible) return json({ outcome: 'BLOCKED', reason: eligibility?.reason || 'REPAIR_ELIGIBILITY_UNAVAILABLE' });
-      const result = await store.reconcileConfirmedBrokerClosure(groupId, legId, {
-        tradeAccountId: payload.tradeAccountId, brokerPositionId: payload.brokerPositionId,
-        observedAt: payload.observedAt, snapshot: payload.snapshot, allowPartial: true, useAuthoritativeState: true,
-      });
-      return json({ outcome: result.outcome });
+      const repair = async () => {
+        const now = Date.now();
+        if (typeof payload.observedAt !== 'number' || !Number.isFinite(payload.observedAt)
+          || payload.observedAt < now - 120_000 || payload.observedAt > now + 5_000
+          || !Array.isArray(payload.snapshot.deals)
+          || payload.snapshot.deals.some(deal => !['OUT', 'OUT_BY', '1', '3'].includes(String(deal?.entry).toUpperCase()))) {
+          return json({ outcome: 'BLOCKED', reason: 'FRESH_MT5_EXIT_EVIDENCE_REQUIRED' });
+        }
+        const eligibility = await withTradingPersistence(this.env, 'checkBrokerActivityRepairEligibility',
+          headerWorkspaceId, groupId, legId, payload.tradeAccountId, payload.brokerPositionId, payload.snapshot);
+        if (!eligibility?.eligible) return json({ outcome: 'BLOCKED', reason: eligibility?.reason || 'REPAIR_ELIGIBILITY_UNAVAILABLE' });
+        const result = await store.reconcileConfirmedBrokerClosure(groupId, legId, {
+          tradeAccountId: payload.tradeAccountId, brokerPositionId: payload.brokerPositionId,
+          observedAt: payload.observedAt, snapshot: payload.snapshot, allowPartial: true, useAuthoritativeState: true,
+        });
+        return json({ outcome: result.outcome });
+      };
+      // Serialize overlapping maintenance scans for this workspace object.
+      const pending = this.reconciliationTail.then(repair, repair);
+      this.reconciliationTail = pending.catch(() => {});
+      return pending;
     }
 
     const pendingSnapshotMatch = path.match(/^\/groups\/([^/]+)\/legs\/([^/]+)\/pending-order-snapshot$/);
