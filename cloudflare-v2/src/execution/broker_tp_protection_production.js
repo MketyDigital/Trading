@@ -76,6 +76,16 @@ export function createProductionBrokerTpProtectionRuntime({
 } = {}) {
   return async function run(env = {}, { persistenceRuntime = null } = {}) {
     if (env.BROKER_TP_PROTECTION_ENABLED === 'false') return { status: 'disabled', scanned: 0, confirmed: 0, applied: 0, skipped: 0 };
+    const maintenance = env.BROKER_ACTIVITY_RECONCILIATION_MODE === 'maintenance';
+    if (maintenance) {
+      if (env.BROKER_ACTIVITY_RECONCILIATION_DRAINED !== 'true' || !persistenceRuntime?.runtimeControls?.getExecutionControls) {
+        return { status: 'blocked', reason: 'MAINTENANCE_RECONCILIATION_NOT_READY', scanned: 0, applied: 0 };
+      }
+      const controls = await persistenceRuntime.runtimeControls.getExecutionControls();
+      if (!['tradingAccess', 'brokerExecution', 'liveBrokerExecution'].every(key => controls?.[key]?.ok === true && controls[key].enabled === false)) {
+        return { status: 'blocked', reason: 'MAINTENANCE_CONTROLS_NOT_DISABLED', scanned: 0, applied: 0 };
+      }
+    }
     const persistence = persistenceRuntime ? null : await persistenceFactory(env);
     const supabase = persistence?.supabase || null;
     if (!persistenceRuntime && !supabase) throw new Error('broker TP persistence client unavailable');
@@ -244,8 +254,8 @@ export function createProductionBrokerTpProtectionRuntime({
       return result;
     };
     const runtime = createBrokerTpProtectionRuntime({
-      loadCandidates: async ({ limit, pageSeed, observationDueBefore }) => persistenceRuntime
-        ? persistenceRuntime.tradeState.listBrokerTpProtectionCandidates({ pageSize: limit, pageSeed, observationDueBefore })
+      loadCandidates: async ({ limit, pageSeed, observationDueBefore, repairMode }) => persistenceRuntime
+        ? persistenceRuntime.tradeState.listBrokerTpProtectionCandidates({ pageSize: limit, pageSeed, observationDueBefore, ...(repairMode ? { repairMode: true } : {}) })
         : persistence.listBrokerTpProtectionCandidates({ pageSize: limit, pageSeed, observationDueBefore }),
       loadAccount: async (workspaceId, accountId) => {
         if (!depsByWorkspace.has(workspaceId)) depsByWorkspace.set(workspaceId,
@@ -257,6 +267,14 @@ export function createProductionBrokerTpProtectionRuntime({
       },
       loadSourceEvent,
       recordObservation,
+      reconcileActivity: maintenance ? async ({ candidate, snapshot, nowMs }) => {
+        // Authenticated broker identity was checked by the read adapter and
+        // runtime. The DO rechecks authority, controls, binding and obligations.
+        return sendObservationRequest(env, candidate.workspaceId,
+          `/groups/${encodeURIComponent(candidate.groupId)}/legs/${encodeURIComponent(candidate.legId)}/reconcile-broker-activity`,
+          { tradeAccountId: candidate.tradeAccountId, brokerPositionId: candidate.brokerPositionId,
+            observedAt: nowMs, snapshot });
+      } : null,
       recordActivityEvent,
       readPositionCloseStatus: async ({ account, candidate, nowMs }) => {
         const workspaceDeps = depsByWorkspace.get(candidate.workspaceId);
