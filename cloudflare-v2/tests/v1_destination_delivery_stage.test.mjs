@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { runV1DestinationDeliveryStage } from '../src/destinations/v1_destination_delivery_stage.js';
+import { runV1DestinationDeliveryStage, createV1DestinationDeliveryStore } from '../src/destinations/v1_destination_delivery_stage.js';
 
 const event = {
   workspace_hint: 'ws-1',
@@ -205,4 +205,27 @@ test('updates-only Telegram destination blocks a new trade signal before sending
   assert.equal(telegramCalls, 0);
   assert.equal(stage.succeeded, 0);
   assert.equal(stage.routed, 0);
+});
+
+test('authoritative delivery routing uses narrow queries without losing template or shared credential resolution', async () => {
+  const never = async () => { throw new Error('unexpected workspace-wide read'); };
+  const store = createV1DestinationDeliveryStore(null, { persistenceRuntime: {
+    routes: { list: never, async listActiveBySource(w,s) {
+      assert.deepEqual([w,s],['ws-1','src-1']);
+      return [{id:'route',source_connection_id:s,destination_id:'dest-1',source_feed_id:'feed-1',is_active:true,filters:{allowedCanonicalSymbols:['XAUUSD']}}];
+    }},
+    sourceFeeds: { async findActiveFeed(w,s,f) { assert.deepEqual([w,s,f],['ws-1','src-1','native-feed']); return {id:'feed-1'}; } },
+    destinations: {
+      listDestinations:never,listTemplates:never,listConnections:never,
+      async listDestinationsByIds(w,ids,opts) { assert.deepEqual([w,ids,opts],['ws-1',['dest-1'],{activeOnly:true}]); return [routedTelegram({template_id:'template-1',credential_connection_id:'conn-1'})]; },
+      async listTemplatesByIds(w,ids) { assert.deepEqual([w,ids],['ws-1',['template-1']]); return [{id:'template-1',formatting_mode:'template',parse_mode:'HTML'}]; },
+      async listConnectionsByIds(w,ids) { assert.deepEqual([w,ids],['ws-1',['conn-1']]); return [{id:'conn-1',is_active:true,credential_ciphertext:'shared-cipher',provider_type:'telegram_bot_api'}]; },
+    },
+  }});
+  const rows = await store.listRoutedDestinations('ws-1','src-1',{providerFeedId:'native-feed'});
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].template.id,'template-1');
+  assert.equal(rows[0].shared_credential_ciphertext,'shared-cipher');
+  assert.equal(rows[0].source_feed_id,'feed-1');
+  assert.deepEqual(rows[0].route_filters,{allowedCanonicalSymbols:['XAUUSD']});
 });
