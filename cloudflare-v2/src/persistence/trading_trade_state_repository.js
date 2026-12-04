@@ -373,5 +373,38 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     });
   }
 
-  return { saveGroup, loadGroup, loadActive, listPendingOrderLifecycles, hasSourceEventGroup, listBrokerTpProtectionCandidates, recordBrokerObservation };
+  // Conservative maintenance-only eligibility: no new broker commands,
+  // no competing open binding, no enabled follower relationship and no
+  // unresolved delivery obligation in this workspace. A missing schema or
+  // unavailable authority fails closed. Caller must also drain ingress and
+  // consumers; these reads are not a distributed execution lock.
+  async function checkBrokerActivityRepairEligibility(workspaceId, groupId, legId, tradeAccountId, brokerPositionId) {
+    await verifyTradingStorageAuthority(authority, { postgresDatabase });
+    const d1 = authority.kind === 'd1';
+    const schema = d1 ? '' : 'trading_storage.';
+    const controls = d1 ? 'trading_runtime_controls' : 'trading_storage.runtime_controls';
+    const params = [String(workspaceId), String(groupId), String(legId), String(tradeAccountId), String(brokerPositionId)];
+    const sql = `SELECT
+      (SELECT COUNT(*) FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id
+        WHERE g.workspace_id=${d1?'?1':'$1'} AND g.runtime_group_id=${d1?'?2':'$2'} AND l.runtime_leg_id=${d1?'?3':'$3'}
+          AND g.trade_account_id=${d1?'?4':'$4'} AND l.broker_position_id=${d1?'?5':'$5'} AND l.status='OPEN') AS exact_binding,
+      (SELECT COUNT(*) FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id
+        WHERE g.workspace_id=${d1?'?1':'$1'} AND g.trade_account_id=${d1?'?4':'$4'} AND l.broker_position_id=${d1?'?5':'$5'}
+          AND l.status IN ('OPEN','PENDING','PLANNED')) AS active_bindings,
+      (SELECT COUNT(*) FROM ${schema}trading_account_followers WHERE workspace_id=${d1?'?1':'$1'}
+        AND enabled=${d1?'1':'TRUE'} AND (parent_account_id=${d1?'?4':'$4'} OR follower_account_id=${d1?'?4':'$4'})) AS follower_links,
+      (SELECT COUNT(*) FROM ${schema}destination_deliveries WHERE workspace_id=${d1?'?1':'$1'}
+        AND (status IN ('PENDING','RETRYABLE','UNCERTAIN') OR failure_class='STATE_BINDING_PENDING')) AS unresolved_deliveries,
+      (SELECT COUNT(*) FROM ${controls} WHERE control_key IN ('trading_access_enabled','broker_execution_enabled','live_broker_execution_enabled')
+        AND enabled=${d1?'0':'FALSE'}) AS disabled_controls`;
+    const row = d1 ? await authority.binding.prepare(sql).bind(...params).first()
+      : (await postgresDatabase.query(sql, params)).rows?.[0];
+    if (!row || Number(row.disabled_controls) !== 3) return { eligible: false, reason: 'MAINTENANCE_CONTROLS_NOT_DISABLED' };
+    if (Number(row.exact_binding) !== 1 || Number(row.active_bindings) !== 1) return { eligible: false, reason: 'POSITION_BINDING_NOT_UNIQUE' };
+    if (Number(row.follower_links) !== 0) return { eligible: false, reason: 'FOLLOWER_REVIEW_REQUIRED' };
+    if (Number(row.unresolved_deliveries) !== 0) return { eligible: false, reason: 'DELIVERY_REVIEW_REQUIRED' };
+    return { eligible: true };
+  }
+
+  return { saveGroup, loadGroup, loadActive, listPendingOrderLifecycles, hasSourceEventGroup, listBrokerTpProtectionCandidates, recordBrokerObservation, checkBrokerActivityRepairEligibility };
 }
