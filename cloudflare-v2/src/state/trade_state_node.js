@@ -139,6 +139,38 @@ export class TradeStateNode {
       return json(result);
     }
 
+    // Bounded internal batch. Each item uses the same monotonic observation
+    // transition as the single route; an invalid item cannot poison siblings.
+    if (method === 'POST' && path === '/broker-observations/batch') {
+      if (!headerWorkspaceId) return json({ error: 'workspace header required' }, 400);
+      const payload = await body(request);
+      if (!Array.isArray(payload?.items) || !payload.items.length || payload.items.length > 50) {
+        return json({ error: '1 to 50 observations required' }, 400);
+      }
+      const results = [];
+      for (const item of payload.items) {
+        try {
+          const { groupId, legId, tradeAccountId, brokerPositionId, observation } = item || {};
+          if (![groupId, legId, tradeAccountId, brokerPositionId].every(v => typeof v === 'string' && v.trim())
+            || !observation || typeof observation !== 'object' || Array.isArray(observation)) {
+            results.push({ outcome: 'MISMATCH' }); continue;
+          }
+          const group = await store.getGroup(groupId);
+          const leg = group?.legs?.find(v => String(v.legId) === legId);
+          if (!group || String(group.workspaceId) !== headerWorkspaceId
+            || String(group.tradeAccountId) !== tradeAccountId
+            || !leg || String(leg.brokerPositionId) !== brokerPositionId) {
+            results.push({ outcome: 'MISMATCH' }); continue;
+          }
+          const result = await store.recordBrokerObservation(groupId, legId, observation);
+          results.push({ outcome: result.outcome });
+        } catch {
+          results.push({ outcome: 'FAILED' });
+        }
+      }
+      return json({ results });
+    }
+
     const brokerObservationMatch = path.match(/^\/groups\/([^/]+)\/legs\/([^/]+)\/broker-observation$/);
     if (method === 'POST' && brokerObservationMatch) {
       if (!headerWorkspaceId) return json({ error: 'workspace header required' }, 400);
