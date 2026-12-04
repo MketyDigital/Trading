@@ -287,3 +287,27 @@ test('enforces a hard sixty-second minimum snapshot interval', async () => {
   await run({ BROKER_POSITION_SNAPSHOT_INTERVAL_MS: '1000' });
   assert.equal(options.observationDueBefore, '1970-01-01T00:01:00.000Z');
 });
+
+test('maintenance scan handles only observed activity; it never invokes management, even for TP', async () => {
+  const mode = { BROKER_ACTIVITY_RECONCILIATION_MODE: 'maintenance', BROKER_ACTIVITY_RECONCILIATION_DRAINED: 'true' };
+  let repairs = 0;
+  const { run, calls } = runtime({
+    loadAccount: async () => ({ ...account, execution_enabled: false }),
+    readPositionCloseStatus: async () => ({ ...snapshot, deals: [{ ...snapshot.deals[0], reason: 'SL' }] }),
+    recordObservation: async () => { throw new Error('must not write a normal observation'); },
+    recordActivityEvent: async () => { throw new Error('must not reserve a management event'); },
+    applyActivity: async () => { throw new Error('must not execute'); },
+    reconcileActivity: async () => { repairs++; return { outcome: 'APPLIED' }; },
+  });
+  assert.equal((await run({ ...mode, BROKER_ACTIVITY_RECONCILIATION_DRAINED: 'false' })).status, 'blocked');
+  assert.equal(repairs, 0);
+  const result = await run(mode);
+  assert.equal(result.reconciled, 1);
+  assert.equal(result.applied, 1);
+  assert.equal(repairs, 1);
+  assert.equal(calls.applies, 0);
+  const tp = runtime({ reconcileActivity: async () => { throw new Error('TP obligations must be reviewed'); } });
+  const tpResult = await tp.run(mode);
+  assert.equal(tpResult.repairDeferredTp, 1);
+  assert.equal(tp.calls.applies, 0);
+});
