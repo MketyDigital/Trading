@@ -147,7 +147,7 @@ test('maintenance adapter refuses enabled controls and uses only the authenticat
   });
   const persistenceRuntime = { runtimeControls: { async getExecutionControls() {
     const control = { ok: true, enabled }; return { tradingAccess: control, brokerExecution: control, liveBrokerExecution: control };
-  } }, tradeState: { async listBrokerTpProtectionCandidates(options) {
+  } }, tradeState: { async checkBrokerActivityRepairEligibility() { return { eligible: true }; }, async listBrokerTpProtectionCandidates(options) {
     assert.equal(options.repairMode, true);
     return [{ workspaceId: 'workspace-1', groupId: 'group-1', tradeAccountId: 'account-1', legId: 'leg-1', brokerPositionId: '7001', targetIndex: 1 }];
   } } };
@@ -158,7 +158,11 @@ test('maintenance adapter refuses enabled controls and uses only the authenticat
   assert.equal((await runtime(env, { persistenceRuntime })).status, 'blocked');
   assert.equal(calls.length, 0);
   enabled = false;
-  const result = await runtime(env, { persistenceRuntime });
+  const dryRun = await runtime(env, { persistenceRuntime });
+  assert.equal(dryRun.repairEligible, 1);
+  assert.equal(dryRun.reconciled, 0);
+  assert.equal(calls.length, 0);
+  const result = await runtime({ ...env, BROKER_ACTIVITY_RECONCILIATION_APPLY: 'true' }, { persistenceRuntime });
   assert.equal(result.reconciled, 1);
   assert.equal(calls.length, 1);
   assert.match(calls[0].url, /reconcile-broker-activity$/);
