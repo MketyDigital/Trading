@@ -52,7 +52,13 @@ export function createProductionPendingOrderLifecycleRuntime({
       clock,
     });
     try {
-      return await runtime(env);
+      const result = await runtime(env);
+      if (env.TRADING_DO_SCAN_DIAGNOSTICS_ENABLED === 'true') {
+        console.info(JSON.stringify({ event: 'trading_do_scan', operation: 'pending_orders',
+          scanned: result.scanned, applied: result.applied, skipped: result.skipped,
+          unchangedPending: result.unchangedPending, snapshotRequests: result.snapshotRequests }));
+      }
+      return result;
     } finally {
       // cTrader OAuth readers keep short-lived broker sessions open while a
       // scan processes multiple orders for the same account. Always release
