@@ -85,6 +85,8 @@ function toCandidate(row) {
     lots: Number(row.lots), executedLots: asNumberOrNull(row.executed_lots), brokerPositionId: String(row.broker_position_id || ''),
     stopLoss: asNumberOrNull(row.stop_loss ?? group.stop_loss), takeProfit: asNumberOrNull(row.take_profit),
     lastBrokerObservedAt: row.last_broker_observed_at ? new Date(row.last_broker_observed_at).getTime() : undefined,
+    lastBrokerStatus: row.last_broker_status == null ? null : String(row.last_broker_status),
+    lastBrokerSourceVersion: row.last_broker_source_version == null ? null : String(row.last_broker_source_version),
     lastBrokerSnapshotFingerprint: row.last_broker_snapshot_fingerprint == null ? null : String(row.last_broker_snapshot_fingerprint),
     createdAt: row.created_at ? new Date(row.created_at).getTime() : undefined,
   };
@@ -235,7 +237,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
       : '';
     const dueValues = observationDueBefore ? [String(observationDueBefore)] : [];
     const limitParam = authority.kind === 'd1' ? '?' : `$${dueValues.length + 1}`;
-    const rowsSql = `SELECT l.workspace_id, l.position_group_id, l.runtime_leg_id, l.target_index, l.logical_target_index, l.lots, l.executed_lots, l.broker_position_id, l.stop_loss, l.take_profit, l.last_broker_observed_at, l.last_broker_snapshot_fingerprint, l.created_at,
+    const rowsSql = `SELECT l.workspace_id, l.position_group_id, l.runtime_leg_id, l.target_index, l.logical_target_index, l.lots, l.executed_lots, l.broker_position_id, l.stop_loss, l.take_profit, l.last_broker_observed_at, l.last_broker_status, l.last_broker_source_version, l.last_broker_snapshot_fingerprint, l.created_at,
       g.runtime_group_id, g.trade_account_id, g.source_event_id, g.source_instance_id, g.source_event_ids, g.thread_id, g.canonical_symbol, g.side, g.order_type, g.entry, g.stop_loss AS group_stop_loss, g.status AS group_status, g.created_at AS group_created_at, g.updated_at AS group_updated_at
       FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id WHERE ${duePredicate} l.status='OPEN' AND g.status='OPEN' AND l.broker_position_id IS NOT NULL AND ${eligiblePositionPredicate}
       ORDER BY CASE WHEN l.last_broker_observed_at IS NULL THEN 0 ELSE 1 END, l.last_broker_observed_at ASC, l.created_at ASC, l.id ASC LIMIT ${limitParam}`;
