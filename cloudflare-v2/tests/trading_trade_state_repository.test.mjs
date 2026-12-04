@@ -602,6 +602,6 @@ test('owner retirement protects exact tickets, preserves broker evidence, pendin
  await assert.rejects(store.saveGroup(original),/RECONCILED_TERMINAL_LEG_CONFLICT/);
  assert.equal((await store.recordBrokerObservation(group.workspaceId,group.id,'stale-open',{observedAt:Date.now(),status:'UNRESOLVED'})).outcome,'STALE');
  await store.saveGroup({...saved,updatedAt:Date.now()+1,legs:saved.legs.map(l=>l.legId==='keep-pending'?{...l,stopLoss:158}:l)});
- assert.equal((await store.loadGroup(group.workspaceId,group.id)).legs[3].stopLoss,158);
+ assert.equal(Number((await store.loadGroup(group.workspaceId,group.id)).legs[3].stopLoss),158);
  setup.sqlite.close();
 });

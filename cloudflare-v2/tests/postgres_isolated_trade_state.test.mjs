@@ -45,6 +45,19 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
     const saved=await store.loadGroup(workspaceId,group.id);
     assert.equal(saved.status,'CLOSED');assert.deepEqual(saved.legs[0].brokerDealIds,['entry','exit']);
     await assert.rejects(store.saveGroup(group),/RECONCILED_TERMINAL_LEG_CONFLICT/);
+    // Owner-confirmed retirement uses the same actual PostgreSQL schema,
+    // including nullable observation metadata on a historical pending order.
+    const oldGroup={...group,id:'owner-old',status:'PENDING',legs:[{...group.legs[0],legId:'owner-order',status:'PENDING',brokerPositionId:null,brokerOrderId:'old-order',brokerDealIds:[],lastBrokerObservedAt:undefined}]};
+    await store.saveGroup(oldGroup);
+    const oldVersion=await store.loadGroupForRepair(workspaceId,oldGroup.id);
+    const retired={...oldVersion.group,status:'CLOSED',updatedAt:at+3000,legs:oldVersion.group.legs.map(l=>({...l,status:'CANCELLED',lots:0,lifecycleTrackingEnabled:false,failureCode:'OWNER_RETIRED:'}))};
+    await store.saveGroup(retired,{expectedVersion:oldVersion.version,ownerRetirement:true});
+    await assert.rejects(store.saveGroup(oldGroup),/RECONCILED_TERMINAL_LEG_CONFLICT/);
+    const ownerSaved=await store.loadGroup(workspaceId,oldGroup.id);
+    assert.equal(ownerSaved.legs[0].brokerOrderId,'old-order');
+    assert.equal(ownerSaved.legs[0].status,'CANCELLED');
+    assert.equal(ownerSaved.legs[0].closedAt,undefined);
+    await store.saveGroup({...ownerSaved,updatedAt:at+4000});
     // The passive replica must preserve JSON array types, not JSON strings.
     await db.query("UPDATE trading_storage.authority_control SET active_authority='d1',authority_epoch=2,writes_fenced=true WHERE singleton_id=1");
     const replicaGroup={...group,id:'replica-group',legs:[{...group.legs[0],legId:'replica-leg',brokerPositionId:'replica-position'}]};

@@ -343,6 +343,9 @@ export class TradeStateStore {
     const targets=new Map(manifest.map(item=>[String(item.legId),item]));
     if(targets.size!==manifest.length)return {outcome:'BLOCKED',retired:0};
     const ticketFields=['brokerPositionId','brokerOrderId','originatingOrderId'];
+    // A planned leg can represent a broker action still being bound. Defer
+    // its group rather than interfere with a concurrent signal.
+    if(group.legs.some(l=>l.status==='PLANNED'))return {outcome:'STALE',retired:0};
     let retired=0;
     const legs=group.legs.map(leg=>{
       const item=targets.get(String(leg.legId));
