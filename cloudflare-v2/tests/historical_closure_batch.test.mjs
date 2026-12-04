@@ -15,7 +15,7 @@ function harness(snapshot=proof,eligible=true){
 }
 test('manifest is read only; verify requires proof; apply never dispatches',async()=>{
  const h=harness();
- assert.deepEqual(await h.run({mode:'discover'}),{ok:true,manifest:[item],nextCursor:'row'});assert.equal(h.counts().reads,0);
+ assert.deepEqual(await h.run({mode:'discover'}),{ok:true,manifest:[{...item,openedAt:1000}],nextCursor:'row'});assert.equal(h.counts().reads,0);
  assert.equal((await h.run({mode:'verify',manifest:[item]})).eligible,1);assert.equal(h.counts().applies,0);
  await assert.rejects(h.run({mode:'apply',manifest:[item]}),/STATE_ONLY_CONFIRMATION_REQUIRED/);
  assert.equal((await h.run({mode:'apply',confirmStateOnly:true,manifest:[item,item,{...item,rowId:'missing'}]})).applied,1);
@@ -38,4 +38,23 @@ test('owner endpoint requires authentication and explicit state-only confirmatio
  assert.equal((await handleMketyAdminTradeRepairRequest(request('test',{mode:'apply'}),e,options)).status,400);
  assert.equal((await handleMketyAdminTradeRepairRequest(request('test',{mode:'apply',confirmStateOnly:true}),{MKETY_TRADING_ADMIN_SECRET:'test'},options)).status,403);
  assert.equal((await handleMketyAdminTradeRepairRequest(request('test',{mode:'apply',confirmStateOnly:true}),e,options)).status,200);
+});
+
+test('diagnostic verifies current open position without close history or repair',async()=>{
+ const store={async listHistoricalRepairManifestPage(){return{candidates:[row]};}};
+ let history=0;
+ const result=await runHistoricalClosureBatch({env,persistenceRuntime:{tradeState:store},body:{mode:'verify',diagnostic:true,manifest:[item]},
+ dependenciesFactory:()=>({accountLoader:async()=>account,readBrokerPositionStatus:async()=>({...proof,isOpen:true}),
+ readBrokerPositionCloseStatus:async()=>{history++;throw Error('must not read closed history');}}),apply:()=>{throw Error('must not apply');}});
+ assert.equal(result.protectedOpen,1);assert.equal(history,0);
+ assert.deepEqual(result.reasons,{CURRENT_POSITION_CONFIRMED_OPEN:1});
+});
+test('diagnostic failure labels never reveal provider text or mark absent positions closed',async()=>{
+ const store={async listHistoricalRepairManifestPage(){return{candidates:[row]};}};
+ const result=await runHistoricalClosureBatch({env,persistenceRuntime:{tradeState:store},body:{mode:'verify',diagnostic:true,manifest:[item]},
+ dependenciesFactory:()=>({accountLoader:async()=>account,readBrokerPositionStatus:async()=>({...proof,isOpen:false}),
+ readBrokerPositionCloseStatus:async()=>{throw Error('MT5 connector position close history request failed: 404 secret-url');}}),apply:()=>{throw Error('must not apply');}});
+ assert.equal(result.unresolved,1);assert.equal(result.eligible,0);
+ assert.deepEqual(result.reasons,{CURRENT_POSITION_ABSENT:1,CLOSE_HISTORY_BROKER_HTTP_404:1});
+ assert.equal(JSON.stringify(result).includes('secret-url'),false);
 });

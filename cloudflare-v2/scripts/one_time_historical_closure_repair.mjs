@@ -11,8 +11,8 @@ function addTotals(total,result,expected){
  for(const f of counts)total[f]+=result[f];
 }
 
-export async function runOneTimeRepair({request,confirmStateOnly=false,report=()=>{},maxCandidates=2000}){
- if(confirmStateOnly!==true)throw Error('STATE_ONLY_CONFIRMATION_REQUIRED');
+export async function runOneTimeRepair({request,confirmStateOnly=false,report=()=>{},maxCandidates=2000,diagnosticOnly=false}){
+ if(!diagnosticOnly&&confirmStateOnly!==true)throw Error('STATE_ONLY_CONFIRMATION_REQUIRED');
  const manifest=[],seen=new Set(),cursors=new Set();
  let cursor=null;
  // Finish discovery before any repair. No moving age/window or repeat scan.
@@ -28,6 +28,33 @@ export async function runOneTimeRepair({request,confirmStateOnly=false,report=()
    cursor=page.nextCursor;if(cursor!==null)cursors.add(cursor);
  }while(cursor!==null);
  report({stage:'manifest',candidates:manifest.length});
+ if(diagnosticOnly){
+   // Sample newest and oldest candidate for each account (bounded 20
+   // accounts), never repeat the full failed sweep and never apply writes.
+   const accounts=new Map();
+   for(const item of manifest){
+     const accountKey=JSON.stringify([item.workspaceId,item.tradeAccountId]);
+     if(!accounts.has(accountKey))accounts.set(accountKey,[]);
+     accounts.get(accountKey).push(item);
+   }
+   const sample=[];
+   for(const rows of [...accounts.values()].slice(0,20)){
+     rows.sort((a,b)=>(Number(b.openedAt)||0)-(Number(a.openedAt)||0));
+     sample.push(rows[0]);if(rows.length>1)sample.push(rows.at(-1));
+   }
+   const verification=blank(),reasons={};
+   for(let i=0;i<sample.length;i+=5){
+     const batch=sample.slice(i,i+5);
+     const result=await request({mode:'verify',diagnostic:true,manifest:batch});
+     addTotals(verification,result,batch.length);
+     for(const [reason,n] of Object.entries(result.reasons||{})){
+       if(!/^[A-Z0-9_]{1,100}$/.test(reason)||!Number.isSafeInteger(n)||n<0||n>batch.length)throw Error('INVALID_DIAGNOSTIC_REASON');
+       reasons[reason]=(reasons[reason]||0)+n;
+     }
+   }
+   report({stage:'diagnostic-complete',accounts:accounts.size,sampledAccounts:Math.min(accounts.size,20),...verification,reasons});
+   return {manifestSize:manifest.length,verification,reasons};
+ }
  const verification=blank(),eligible=[];
  for(let i=0;i<manifest.length;i+=5){
    const batch=manifest.slice(i,i+5);
@@ -62,8 +89,9 @@ export async function runOneTimeRepair({request,confirmStateOnly=false,report=()
 
 async function main(){
  const secret=process.env.MKETY_HISTORY_ADMIN_SECRET;
- if(!secret||process.env.MKETY_HISTORY_CONFIRM_STATE_ONLY!=='true')throw Error('REPAIR_CONFIGURATION_MISSING');
- await runOneTimeRepair({confirmStateOnly:true,report:value=>console.log(JSON.stringify(value)),request:async body=>{
+ const diagnosticOnly=process.env.MKETY_HISTORY_DIAGNOSTIC_ONLY==='true';
+ if(!secret||(!diagnosticOnly&&process.env.MKETY_HISTORY_CONFIRM_STATE_ONLY!=='true'))throw Error('REPAIR_CONFIGURATION_MISSING');
+ await runOneTimeRepair({diagnosticOnly,confirmStateOnly:!diagnosticOnly,report:value=>console.log(JSON.stringify(value)),request:async body=>{
    const response=await fetch('https://trade.mkety.com/api/v1/mkety-admin/trade-repair/historical-closures',{
      method:'POST',redirect:'error',headers:{'content-type':'application/json','X-Mkety-Admin-Secret':secret},body:JSON.stringify(body),signal:AbortSignal.timeout(90000)
    });

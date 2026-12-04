@@ -32,3 +32,17 @@ test('uncertain apply is not automatically retried',async()=>{
  }}),/STATE_ONLY_APPLICATION_STOPPED/);
  assert.equal(applies,1);
 });
+
+test('diagnostic-only samples two positions per account without apply or confirmation',async()=>{
+ const rows=[1,2,3].map(n=>({...item(n),openedAt:n}));
+ const calls=[];
+ const out=await runOneTimeRepair({diagnosticOnly:true,request:async body=>{
+   calls.push(body);
+   if(body.mode==='discover')return{ok:true,manifest:rows,nextCursor:null};
+   assert.equal(body.mode,'verify');assert.equal(body.diagnostic,true);
+   assert.deepEqual(body.manifest,[rows[2],rows[0]]);
+   return result(2,{protectedOpen:1,unresolved:1,reasons:{CURRENT_POSITION_CONFIRMED_OPEN:1,CLOSE_HISTORY_BROKER_HTTP_404:1}});
+ }});
+ assert.equal(out.verification.examined,2);assert.equal(out.reasons.CLOSE_HISTORY_BROKER_HTTP_404,1);
+ assert.equal(calls.some(c=>c.mode==='apply'),false);
+});
