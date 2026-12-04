@@ -4,6 +4,7 @@ import { runHistoricalClosureBatch } from '../src/execution/historical_closure_b
 import { handleMketyAdminTradeRepairRequest } from '../src/http/v1_mkety_admin_trade_repair.js';
 const env={BROKER_ACTIVITY_HISTORICAL_REPAIR_ENABLED:'true'};
 const row={rowId:'row',workspaceId:'ws',groupId:'g',legId:'l',tradeAccountId:'a',brokerPositionId:'123',symbol:'EURUSD',side:'BUY',openedAt:1000};
+const item=Object.fromEntries(['rowId','workspaceId','groupId','legId','tradeAccountId','brokerPositionId'].map(key=>[key,row[key]]));
 const account={id:'a',workspace_id:'ws',account_id:'broker',server_name:'Demo',environment:'demo',platform:'mt5',is_active:true};
 const proof={accountId:'broker',serverName:'Demo',environment:'demo',isLive:false,positionId:'123',isOpen:false,initialLots:0.1,closedLots:0.1,deals:[{dealId:'exit',positionId:'123',lots:0.1,entry:'OUT',reason:'SL'}]};
 function harness(snapshot=proof,eligible=true){
@@ -14,16 +15,18 @@ function harness(snapshot=proof,eligible=true){
 }
 test('manifest is read only; verify requires proof; apply never dispatches',async()=>{
  const h=harness();
- assert.deepEqual(await h.run({mode:'discover'}),{ok:true,ids:['row'],nextCursor:'row'});assert.equal(h.counts().reads,0);
- assert.equal((await h.run({mode:'verify',ids:['row']})).eligible,1);assert.equal(h.counts().applies,0);
- await assert.rejects(h.run({mode:'apply',ids:['row']}),/STATE_ONLY_CONFIRMATION_REQUIRED/);
- assert.equal((await h.run({mode:'apply',confirmStateOnly:true,ids:['row','row','missing']})).applied,1);
+ assert.deepEqual(await h.run({mode:'discover'}),{ok:true,manifest:[item],nextCursor:'row'});assert.equal(h.counts().reads,0);
+ assert.equal((await h.run({mode:'verify',manifest:[item]})).eligible,1);assert.equal(h.counts().applies,0);
+ await assert.rejects(h.run({mode:'apply',manifest:[item]}),/STATE_ONLY_CONFIRMATION_REQUIRED/);
+ assert.equal((await h.run({mode:'apply',confirmStateOnly:true,manifest:[item,item,{...item,rowId:'missing'}]})).applied,1);
+ assert.equal(h.counts().applies,1);
+ assert.equal((await h.run({mode:'apply',confirmStateOnly:true,manifest:[{...item,brokerPositionId:'changed'}]})).deferred,1);
  assert.equal(h.counts().applies,1);
 });
 test('open, uncertain, partial, TP and mismatched broker snapshots cannot be applied',async()=>{
  for(const snapshot of [{...proof,isOpen:true},{...proof,accountId:'other'},{...proof,serverName:'other'},{...proof,closedLots:0.05},{...proof,deals:[{...proof.deals[0],reason:'TP'}]},null]){
    const h=harness(snapshot);
-   assert.equal((await h.run({mode:'apply',confirmStateOnly:true,ids:['row']})).applied,0);
+   assert.equal((await h.run({mode:'apply',confirmStateOnly:true,manifest:[item]})).applied,0);
    assert.equal(h.counts().applies,0);
  }
 });

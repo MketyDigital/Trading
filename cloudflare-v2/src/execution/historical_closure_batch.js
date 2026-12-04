@@ -22,21 +22,25 @@ export async function runHistoricalClosureBatch({env,persistenceRuntime,body,dep
  if(env.BROKER_ACTIVITY_HISTORICAL_REPAIR_ENABLED!=='true'||!store?.listHistoricalRepairManifestPage)throw Error('HISTORICAL_REPAIR_DISABLED');
  if(body.mode==='discover'){
    const page=await store.listHistoricalRepairManifestPage({afterId:body.afterId??null,pageSize:100});
-   return {ok:true,ids:page.candidates.map(c=>c.rowId),nextCursor:page.nextCursor};
+   return {ok:true,manifest:page.candidates.map(c=>({rowId:c.rowId,workspaceId:c.workspaceId,groupId:c.groupId,legId:c.legId,tradeAccountId:c.tradeAccountId,brokerPositionId:c.brokerPositionId})),nextCursor:page.nextCursor};
  }
  if(!['verify','apply'].includes(body.mode)||body.mode==='apply'&&body.confirmStateOnly!==true)throw Error('STATE_ONLY_CONFIRMATION_REQUIRED');
- if(!Array.isArray(body.ids)||!body.ids.length||body.ids.length>5||body.ids.some(id=>typeof id!=='string'||!id.trim()||id.length>128))throw Error('INVALID_MANIFEST_IDS');
+ const identityFields=['rowId','workspaceId','groupId','legId','tradeAccountId','brokerPositionId'];
+ if(!Array.isArray(body.manifest)||!body.manifest.length||body.manifest.length>5||body.manifest.some(item=>!item||identityFields.some(key=>typeof item[key]!=='string'||!item[key].trim()||item[key].length>256)))throw Error('INVALID_MANIFEST_IDS');
  const totals={examined:0,protectedOpen:0,eligible:0,applied:0,unchanged:0,deferred:0,unresolved:0,absent:0};
  const deps=new Map();
+ const eligibleManifest=[];
  try{
    // Sequential broker reads bound connection load; normal trading remains
    // independent. Existing account/provider identity checks stay in force.
-   for(const rowId of new Set(body.ids)){
+   for(const item of new Map(body.manifest.map(item=>[item.rowId,item])).values()){
+     const rowId=item.rowId;
      totals.examined++;
      try{
        const {candidates}=await store.listHistoricalRepairManifestPage({rowId});
        const c=candidates[0];
        if(!c){totals.absent++;continue;}
+       if(identityFields.some(key=>c[key]!==item[key])){totals.deferred++;continue;}
        if(!deps.has(c.workspaceId))deps.set(c.workspaceId,dependenciesFactory({env,persistenceRuntime,workspaceId:c.workspaceId}));
        const reader=deps.get(c.workspaceId);
        const account=await reader.accountLoader(c.workspaceId,c.tradeAccountId);
@@ -51,7 +55,7 @@ export async function runHistoricalClosureBatch({env,persistenceRuntime,body,dep
        if(snapshot.isOpen!==false||activity.status!=='ACTIVITY_CONFIRMED'||!['STOP_LOSS','MANUAL'].includes(activity.kind)){totals.deferred++;continue;}
        if(body.mode==='verify'){
          const result=await store.checkOnlineBrokerClosureEligibility(c.workspaceId,c.groupId,c.legId,c.tradeAccountId,c.brokerPositionId,snapshot);
-         if(result?.eligible)totals.eligible++;else totals.deferred++;
+         if(result?.eligible){totals.eligible++;eligibleManifest.push(item);}else totals.deferred++;
          continue;
        }
        const result=await apply(env,c,snapshot,Number(clock()));
@@ -60,7 +64,7 @@ export async function runHistoricalClosureBatch({env,persistenceRuntime,body,dep
        else totals.deferred++;
      }catch{totals.unresolved++;}
    }
-   return {ok:true,...totals};
+   return {ok:true,...totals,...(body.mode==='verify'?{eligibleManifest}: {})};
  }finally{
    await Promise.allSettled([...deps.values()].map(d=>d?.finalizeExecutionBatch?.()));
  }
