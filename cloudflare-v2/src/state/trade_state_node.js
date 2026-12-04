@@ -101,7 +101,7 @@ export class TradeStateNode {
 
   async fetch(request) {
     if (!this.authorized(request)) return json({ error: 'unauthorized' }, 401);
-    if (this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED !== 'true') return this.handleStateRequest(request);
+    if (this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED !== 'true' || this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY !== 'true') return this.handleStateRequest(request);
     // Online repair shares the existing workspace DO with its normal writers.
     // Serialize only the local state RPCs, never broker or Telegram network
     // requests. Different workspace objects remain independent.
@@ -163,9 +163,14 @@ export class TradeStateNode {
           || payload.snapshot.deals.some(deal => !['OUT', 'OUT_BY', '1', '3'].includes(String(deal?.entry).toUpperCase()))) {
           return json({ outcome: 'BLOCKED', reason: 'FRESH_MT5_EXIT_EVIDENCE_REQUIRED' });
         }
-        const eligibility = await withTradingPersistence(this.env, online ? 'checkOnlineBrokerClosureEligibility' : 'checkBrokerActivityRepairEligibility',
-          headerWorkspaceId, groupId, legId, payload.tradeAccountId, payload.brokerPositionId, payload.snapshot);
-        if (!eligibility?.eligible) return json({ outcome: 'BLOCKED', reason: eligibility?.reason || 'REPAIR_ELIGIBILITY_UNAVAILABLE' });
+        // Online apply rechecks eligibility atomically with its versioned
+        // database write, so a separate preliminary query is unnecessary.
+        // This also lets an exact already-reconciled replay return UNCHANGED.
+        if (!online) {
+          const eligibility = await withTradingPersistence(this.env, 'checkBrokerActivityRepairEligibility',
+            headerWorkspaceId, groupId, legId, payload.tradeAccountId, payload.brokerPositionId, payload.snapshot);
+          if (!eligibility?.eligible) return json({ outcome: 'BLOCKED', reason: eligibility?.reason || 'REPAIR_ELIGIBILITY_UNAVAILABLE' });
+        }
         const result = await store.reconcileConfirmedBrokerClosure(groupId, legId, {
           tradeAccountId: payload.tradeAccountId, brokerPositionId: payload.brokerPositionId,
           observedAt: payload.observedAt, snapshot: payload.snapshot, allowPartial: !online, useAuthoritativeState: true, online,
