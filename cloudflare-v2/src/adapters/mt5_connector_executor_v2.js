@@ -134,6 +134,7 @@ export async function executeMt5ConnectorAction(action, {
   nowMs = Date.now(),
   ttlMs = 15000,
   retryDelayMs = 15000,
+  readConfirmedClose = null,
 } = {}) {
   if (!workspaceId || !accountRowId || !gatewayUrl || !controlSecret) throw new TypeError('MT5 connector configuration required');
   if (!action?.idempotencyKey) throw new TypeError('idempotencyKey required');
@@ -185,6 +186,37 @@ export async function executeMt5ConnectorAction(action, {
       }
       if (reason === 'MT5_CONNECTOR_OFFLINE') throw classifiedError(reason, { code: reason, failureClass: 'RETRYABLE', result: body });
       if (reason === 'MT5_RESULT_TIMEOUT') throw classifiedError(reason, { code: 'MT5_CONNECTOR_RESULT_UNCERTAIN', failureClass: 'UNCERTAIN', result: body });
+      // A rejected close is not success merely because the ticket is missing.
+      // Require fresh authenticated full-close history; never retry the command.
+      if (action.type === 'CLOSE_POSITION' && action.brokerPositionId != null
+        && (/retcode\s*=\s*10036\b/i.test(reason) || /POSITION_NOT_(FOUND|OPEN)|position (not found|already closed|does not exist)/i.test(reason))
+        && typeof readConfirmedClose === 'function') {
+        let proof = null;
+        try { proof = await readConfirmedClose(action); } catch {}
+        const positionId = String(action.brokerPositionId);
+        const deals = proof?.deals;
+        const initial = proof?.initialLots;
+        const closed = proof?.closedLots;
+        if (proof?.isOpen === false && String(proof.positionId) === positionId
+          && String(proof.accountId) === connected.accountNumber
+          && String(proof.serverName ?? '') === String(connected.serverName ?? '')
+          && String(proof.environment ?? '').toLowerCase() === connectedEnvironment(connected)
+          && proof.isLive === (connectedEnvironment(connected) === 'live')
+          && ['demo', 'live'].includes(connectedEnvironment(connected))
+          && typeof initial === 'number' && Number.isFinite(initial) && initial > 0
+          && typeof closed === 'number' && Number.isFinite(closed) && Math.abs(initial - closed) <= 1e-8
+          && Array.isArray(deals) && deals.length > 0
+          && deals.every(d => String(d?.positionId) === positionId && String(d?.dealId ?? '').trim()
+            && typeof d.lots === 'number' && Number.isFinite(d.lots) && d.lots > 0)
+          && new Set(deals.map(d => String(d.dealId))).size === deals.length
+          && Math.abs(deals.reduce((sum, d) => sum + d.lots, 0) - closed) <= 1e-8) {
+          const result = { duplicate: false, reconciledClosed: true, positionClosed: true,
+            brokerPositionId: positionId, brokerOrderId: null, brokerDealId: null,
+            fillPrice: null, platformSymbol: resolved?.platformSymbol ?? null };
+          await deliveryStore.complete(action.idempotencyKey, result);
+          return result;
+        }
+      }
       const classified = classifyMt5RejectedReason(reason, body);
       throw classifiedError(reason, { ...classified, result: body });
     }
