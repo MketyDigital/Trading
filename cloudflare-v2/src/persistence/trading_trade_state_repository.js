@@ -117,7 +117,7 @@ async function assertPostgresTerminalGuard(query, groupId, legs) {
       || Number(leg.lots) !== 0 || Number(leg.remaining_lots) !== 0
       || stamp(leg.last_broker_observed_at) !== stamp(old.last_broker_observed_at)
       || stamp(leg.closed_at) !== stamp(old.closed_at)
-      || leg.last_broker_source_version !== old.last_broker_source_version
+      || (leg.last_broker_source_version??null) !== (old.last_broker_source_version??null)
       || JSON.stringify(leg.broker_deal_ids) !== JSON.stringify(old.broker_deal_ids)) {
       throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
     }
