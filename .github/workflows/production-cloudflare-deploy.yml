@@ -506,7 +506,7 @@ jobs:
 
   owner-retirement-continuation:
     needs: deploy-paid-access-code-dashboard
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && contains(github.event.head_commit.message, '[owner-retirement-continuation]') }}
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && (contains(github.event.head_commit.message, '[owner-retirement-continuation]') || contains(github.event.head_commit.message, '[owner-retirement-final-two]')) }}
     runs-on: ubuntu-latest
     environment: staging
     timeout-minutes: 30
@@ -526,4 +526,5 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           MKETY_HISTORY_ADMIN_SECRET: ${{ secrets.MKETY_TRADING_ADMIN_SECRET }}
           OWNER_RETIREMENT_APPLY: 'true'
+          OWNER_RETIREMENT_FINAL_TWO: ${{ contains(github.event.head_commit.message, '[owner-retirement-final-two]') }}
         run: node cloudflare-v2/scripts/owner_confirmed_retirement.mjs

@@ -595,12 +595,18 @@ test('owner retirement protects exact tickets, preserves broker evidence, pendin
  setup.sqlite.exec("INSERT INTO destination_deliveries(id,workspace_id,destination_type,destination_ref,idempotency_key,status,created_at,updated_at) VALUES ('unknown-retry','workspace-1','mt5','trade-account:account-1','unknown-retry','RETRYABLE','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z')");
  assert.equal((await (await call(payload)).json()).reason,'VERSION_OR_DELIVERY_GUARD');
  setup.sqlite.exec("UPDATE destination_deliveries SET status='FAILED',failure_class='TERMINAL' WHERE id='unknown-retry'");
+ const oldReservation=JSON.stringify({groupId:group.id,action:{legId:'stale-open'}});
+ setup.sqlite.prepare("INSERT INTO destination_deliveries(id,workspace_id,destination_type,destination_ref,idempotency_key,status,request_payload,created_at,updated_at) VALUES ('abandoned','workspace-1','mt5','trade-account:account-1','abandoned','PENDING',?,'2000-01-01T00:00:00Z','2000-01-01T00:00:00Z')").run(oldReservation);
+ setup.sqlite.prepare("INSERT INTO destination_deliveries(id,workspace_id,destination_type,destination_ref,idempotency_key,status,request_payload,created_at,updated_at) VALUES ('due','workspace-1','mt5','trade-account:account-1','due','RETRYABLE',?,'2000-01-01T00:00:00Z','2000-01-01T00:00:00Z')").run(oldReservation);
+ assert.equal((await (await call(payload)).json()).reason,'VERSION_OR_DELIVERY_GUARD');
+ setup.sqlite.exec("UPDATE destination_deliveries SET status='FAILED',failure_class='TERMINAL' WHERE id='due'");
  assert.equal((await (await call({...payload,manifest:[...manifest,original.legs[0]]})).json()).outcome,'STALE');
  assert.deepEqual(await (await call(payload)).json(),{outcome:'APPLIED',retired:2});
  const saved=await store.loadGroup(group.workspaceId,group.id);
  assert.equal(saved.status,'OPEN');assert.equal(saved.legs[0].lots,0.18);
  assert.equal(saved.legs[1].status,'CLOSED');assert.equal(saved.legs[1].executedLots,0.02);
  assert.equal(saved.legs[1].lastBrokerStatus,'ACTIVITY_CONFIRMED');assert.deepEqual(saved.legs[1].brokerDealIds,['prior']);assert.equal(saved.legs[1].closedAt,undefined);
+ assert.equal(setup.sqlite.prepare("SELECT status FROM destination_deliveries WHERE id='abandoned'").get().status,'PENDING');
  assert.equal(saved.legs[2].status,'CANCELLED');assert.equal(saved.legs[2].brokerOrderId,'old-order');
  assert.equal(saved.legs[3].status,'PENDING');assert.equal(saved.legs[3].lots,0.02);
  assert.equal(setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n,before+1);
