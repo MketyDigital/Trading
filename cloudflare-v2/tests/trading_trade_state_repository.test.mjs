@@ -313,6 +313,7 @@ test('PostgreSQL observation writes explicit SL/TP changes and mirrors the same 
       if (match) assert.equal(update.values[Number(match[1]) - 1], observation[key]);
     }
     assert.deepEqual(update.values.slice(-4), [group.workspaceId, group.id, group.legs[0].legId, '2026-02-02T02:40:00.000Z']);
+    assert.ok(update.sql.includes('last_broker_observed_at < $'+update.values.length));
     assert.ok(setup.calls.some(call => call.tx && call.sql.includes('INSERT INTO trading_storage.replication_journal')));
   }
 });

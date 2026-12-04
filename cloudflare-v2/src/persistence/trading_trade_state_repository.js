@@ -517,7 +517,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
         FROM trading_storage.position_groups g
         WHERE l.position_group_id = g.id AND g.workspace_id = $${workspaceParam}
           AND g.runtime_group_id = $${groupParam} AND l.runtime_leg_id = $${legParam}
-          AND (l.last_broker_observed_at IS NULL OR l.last_broker_observed_at < ${observedParam})
+          AND (l.last_broker_observed_at IS NULL OR l.last_broker_observed_at < $${observedParam})
           AND NOT (l.status='CLOSED' AND COALESCE(l.last_broker_status,'')='CLOSURE_RECONCILED')
         RETURNING l.id
       `, values);
