@@ -111,7 +111,13 @@ export class TradeStateStore {
   async hydrateActive() {
     if (this.hydrated || !this.persistence || !this.workspaceId) return;
     const groups = await this.persistence.loadActive(this.workspaceId);
-    for (const group of groups || []) await this.storage.put(groupKey(group.id), group);
+    for (const group of groups || []) {
+      const key = groupKey(group.id);
+      const local = await this.storage.get(key);
+      if (!local || persistenceFingerprint(local) !== persistenceFingerprint(group)) {
+        await this.storage.put(key, group);
+      }
+    }
     this.hydrated = true;
   }
 
@@ -140,7 +146,11 @@ export class TradeStateStore {
       await this.persistence.saveGroup(value);
       this.persistedFingerprints.set(String(value.id), fingerprint);
     }
-    await this.storage.put(groupKey(group.id), value);
+    const key = groupKey(group.id);
+    const local = await this.storage.get(key);
+    if (!local || persistenceFingerprint(local) !== fingerprint) {
+      await this.storage.put(key, value);
+    }
     return value;
   }
 
