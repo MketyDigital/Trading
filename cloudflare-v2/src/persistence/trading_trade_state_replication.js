@@ -14,6 +14,7 @@ const LEG_COLUMNS = new Set([
   'opened_at', 'closed_at', 'created_at', 'updated_at',
 ]);
 const D1_JSON_COLUMNS = new Set(['entry', 'risk_plan', 'policy_snapshot', 'source_event_ids', 'broker_deal_ids']);
+const PG_JSON_COLUMNS = new Set(['entry','risk_plan','policy_snapshot','broker_deal_ids']);
 const OBSERVATION_COLUMNS = new Set([
   'last_broker_observed_at', 'last_broker_source_version', 'last_broker_status',
   'last_broker_snapshot_fingerprint', 'broker_deal_ids', 'stop_loss', 'take_profit',
@@ -86,8 +87,8 @@ function pgUpsert(table, row, conflict, groupId = null) {
   const columns = Object.keys(input);
   const updates = columns.filter(key => !conflict.includes(key)).map(key => `${key} = EXCLUDED.${key}`);
   return {
-    sql: `INSERT INTO trading_storage.${table} (${columns.join(', ')}) VALUES (${columns.map((_, i) => `$${i + 1}`).join(', ')}) ON CONFLICT (${conflict.join(', ')}) DO UPDATE SET ${updates.join(', ')} RETURNING id`,
-    values: Object.values(input),
+    sql: `INSERT INTO trading_storage.${table} (${columns.join(', ')}) VALUES (${columns.map((column, i) => `$${i + 1}${PG_JSON_COLUMNS.has(column)?'::jsonb':''}`).join(', ')}) ON CONFLICT (${conflict.join(', ')}) DO UPDATE SET ${updates.join(', ')} RETURNING id`,
+    values: columns.map(column=>PG_JSON_COLUMNS.has(column)&&input[column]!=null ? JSON.stringify(input[column]) : input[column]),
   };
 }
 
@@ -124,7 +125,7 @@ export async function applyTradingTradeStateReplicationEvent(event, { targetAuth
       if (!persisted || persisted.active_authority !== sourceAuthority || Number(persisted.authority_epoch) !== epoch) {
         throw new Error('Passive PostgreSQL replica rejected stale or mismatched authority epoch');
       }
-      const values = columns.map((column) => column === 'broker_deal_ids' ? JSON.stringify(patch[column]) : patch[column]);
+      const values = columns.map((column) => column === 'broker_deal_ids' ? JSON.stringify(payload.patch[column]) : payload.patch[column]);
       const assignments = columns.map((column, index) => `${column} = $${index + 1}${column === 'broker_deal_ids' ? '::jsonb' : ''}`);
       const workspaceParam = values.length + 1;
       const groupParam = values.length + 2;

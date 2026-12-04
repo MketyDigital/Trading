@@ -5,6 +5,7 @@ import { appendPostgresReplicationEventInTransaction } from './postgres_replicat
 
 const D1_JSON_COLUMNS = new Set(['entry', 'risk_plan', 'policy_snapshot', 'source_event_ids', 'broker_deal_ids']);
 const ACTIVE_STATUSES = ['OPEN', 'PLANNED', 'PENDING'];
+const PG_JSON_COLUMNS = new Set(['entry','risk_plan','policy_snapshot','broker_deal_ids']);
 const ACTIVE_LEG_COLUMNS = [
   'id', 'workspace_id', 'position_group_id', 'runtime_leg_id', 'target_index', 'logical_target_index', 'lots',
   'requested_lots', 'executed_lots', 'remaining_lots', 'stop_loss', 'take_profit', 'status', 'broker_position_id',
@@ -151,10 +152,10 @@ function onlineClosureGuard(d1, workspaceId,groupId,legId,tradeAccountId,positio
 
 function pgUpsertSql(table, row, conflictColumns, schema = 'trading_storage') {
   const columns = Object.keys(row);
-  const values = Object.values(row);
+  const values = columns.map(column=>PG_JSON_COLUMNS.has(column)&&row[column]!=null ? JSON.stringify(row[column]) : row[column]);
   const conflict = conflictColumns.join(', ');
   const updates = columns.filter(column => !conflictColumns.includes(column)).map(column => `${column} = EXCLUDED.${column}`);
-  const sql = `INSERT INTO ${schema}.${table} (${columns.join(', ')}) VALUES (${placeholders(columns.length).join(', ')}) ON CONFLICT (${conflict}) DO UPDATE SET ${updates.join(', ')} RETURNING id`;
+  const sql = `INSERT INTO ${schema}.${table} (${columns.join(', ')}) VALUES (${placeholders(columns.length).map((p,i)=>PG_JSON_COLUMNS.has(columns[i]) ? `${p}::jsonb` : p).join(', ')}) ON CONFLICT (${conflict}) DO UPDATE SET ${updates.join(', ')} RETURNING id`;
   return { sql, values };
 }
 
@@ -357,10 +358,10 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     const schema = authority.kind === 'd1' ? '' : 'trading_storage.';
     const sql = authority.kind === 'd1'
       ? `SELECT 1 AS found FROM ${schema}position_groups WHERE workspace_id=? AND (source_event_id=? OR EXISTS (SELECT 1 FROM json_each(COALESCE(source_event_ids,'[]')) WHERE value=?)) LIMIT 1`
-      : `SELECT 1 AS found FROM ${schema}position_groups WHERE workspace_id=$1 AND (source_event_id=$2 OR source_event_ids @> $3::jsonb) LIMIT 1`;
+      : `SELECT 1 AS found FROM ${schema}position_groups WHERE workspace_id=$1 AND (source_event_id=$2 OR source_event_ids @> $3::text[]) LIMIT 1`;
     const values = authority.kind === 'd1'
       ? [String(workspaceId), String(eventId), String(externalEventId || '')]
-      : [String(workspaceId), String(eventId), JSON.stringify([String(externalEventId || '')])];
+      : [String(workspaceId), String(eventId), [String(externalEventId || '')]];
     const rows = authority.kind === 'd1'
       ? (await authority.binding.prepare(sql).bind(...values).all()).results || []
       : (await postgresDatabase.query(sql, values)).rows || [];
