@@ -268,6 +268,14 @@ export function createProductionBrokerTpProtectionRuntime({
       loadSourceEvent,
       recordObservation,
       reconcileActivity: maintenance ? async ({ candidate, snapshot, nowMs }) => {
+        // Dry-run is the default. It reads eligibility but never calls the DO
+        // repair endpoint or changes a position.
+        if (env.BROKER_ACTIVITY_RECONCILIATION_APPLY !== 'true') {
+          if (!persistenceRuntime?.tradeState?.checkBrokerActivityRepairEligibility) return { outcome: 'BLOCKED' };
+          const eligibility = await persistenceRuntime.tradeState.checkBrokerActivityRepairEligibility(
+            candidate.workspaceId, candidate.groupId, candidate.legId, candidate.tradeAccountId, candidate.brokerPositionId, snapshot);
+          return { outcome: eligibility?.eligible ? 'ELIGIBLE' : 'BLOCKED' };
+        }
         // Authenticated broker identity was checked by the read adapter and
         // runtime. The DO rechecks authority, controls, binding and obligations.
         return sendObservationRequest(env, candidate.workspaceId,
@@ -321,7 +329,7 @@ export function createProductionBrokerTpProtectionRuntime({
       const result = await runtime(env);
       if (env.TRADING_DO_SCAN_DIAGNOSTICS_ENABLED === 'true') {
         console.info(JSON.stringify({ event: 'trading_do_scan', operation: 'broker_protection',
-          scanned: result.scanned, applied: result.applied, ...observationStats }));
+          scanned: result.scanned, applied: result.applied, ...(maintenance ? { reconciled: result.reconciled, repairBlocked: result.repairBlocked, repairEligible: result.repairEligible, repairUnchanged: result.repairUnchanged, repairDeferredTp: result.repairDeferredTp } : {}), ...observationStats }));
       }
       return result;
     } finally {
