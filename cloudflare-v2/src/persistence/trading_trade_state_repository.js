@@ -149,7 +149,7 @@ function onlineClosureGuard(d1, workspaceId,groupId,legId,tradeAccountId,positio
     AND NOT EXISTS(SELECT 1 FROM ${schema}trading_account_followers WHERE workspace_id=${p(1)}
       AND (parent_account_id=${p(4)} OR follower_account_id=${p(4)}))
     AND NOT EXISTS(SELECT 1 FROM ${schema}destination_deliveries WHERE workspace_id=${p(1)}
-      AND destination_type IN ('mt5','ctrader') AND (destination_ref IS NULL OR destination_ref IN (${p(4)},${p(9)}))
+      AND destination_type IN ('mt5','ctrader') AND (destination_ref IS NULL OR destination_ref IN (${p(4)}${d1?'':'::text'},${p(9)}))
       AND (status IN ('PENDING','RETRYABLE','UNCERTAIN') OR failure_class='STATE_BINDING_PENDING'))`;
   return {sql,values};
 }
