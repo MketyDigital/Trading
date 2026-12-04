@@ -209,9 +209,13 @@ export class TradeStateStore {
   // broker account/environment and independently preserve any downstream
   // management obligations. This method never invokes a broker executor.
   async reconcileConfirmedBrokerClosure(groupId, legId, {
-    tradeAccountId, brokerPositionId, observedAt, snapshot,
+    tradeAccountId, brokerPositionId, observedAt, snapshot, allowPartial = false, useAuthoritativeState = false,
   } = {}) {
-    const group = await this.getGroup(groupId);
+    // Maintenance repair reads the current authority rather than a stale DO
+    // cache. Normal state callers retain the existing local recovery path.
+    const group = useAuthoritativeState
+      ? await this.persistence?.loadGroup(this.workspaceId, groupId)
+      : await this.getGroup(groupId);
     if (!group) return { outcome: 'NOT_FOUND', group: null };
     if (!this.workspaceId || String(group.workspaceId) !== this.workspaceId
       || !tradeAccountId || String(group.tradeAccountId) !== String(tradeAccountId)
@@ -225,10 +229,12 @@ export class TradeStateStore {
     const closed = snapshot?.closedLots;
     const deals = snapshot?.deals;
     const tolerance = 1e-8;
+    const full = snapshot?.isOpen === false && Math.abs(initial - closed) <= tolerance;
+    const partial = allowPartial === true && snapshot?.isOpen === true && initial - closed > tolerance;
     if (typeof observedAt !== 'number' || !Number.isFinite(observedAt) || observedAt <= 0
-      || snapshot?.isOpen !== false || typeof initial !== 'number' || typeof closed !== 'number'
+      || (!full && !partial) || typeof initial !== 'number' || typeof closed !== 'number'
       || !Number.isFinite(initial) || !Number.isFinite(closed) || initial <= 0 || closed <= 0
-      || Math.abs(initial - closed) > tolerance || !Array.isArray(deals) || !deals.length || deals.length > 100
+      || !Array.isArray(deals) || !deals.length || deals.length > 100
       || deals.some(deal => !String(deal?.dealId ?? '').trim()
         || String(deal?.positionId ?? '') !== String(brokerPositionId)
         || typeof deal?.lots !== 'number' || !Number.isFinite(deal.lots) || deal.lots <= 0)) {
@@ -239,7 +245,7 @@ export class TradeStateStore {
       || Math.abs(deals.reduce((sum, deal) => sum + deal.lots, 0) - closed) > tolerance) {
       return { outcome: 'UNRESOLVED', group };
     }
-    if (leg.status === 'CLOSED') return { outcome: 'UNCHANGED', group };
+    if (leg.status === 'CLOSED') return { outcome: full ? 'UNCHANGED' : 'MISMATCH', group };
     if (leg.status !== 'OPEN') return { outcome: 'MISMATCH', group };
     const prior = Number(leg.lastBrokerObservedAt);
     if ((Number.isFinite(prior) && observedAt <= prior)
@@ -247,14 +253,18 @@ export class TradeStateStore {
       return { outcome: 'STALE', group };
     }
     const currentLots = Number(leg.lots);
-    if (!Number.isFinite(currentLots) || currentLots <= 0 || currentLots > closed + tolerance) {
+    const remaining = full ? 0 : Number((initial - closed).toFixed(12));
+    if (!Number.isFinite(currentLots) || currentLots <= 0 || currentLots > initial + tolerance
+      || remaining > currentLots + tolerance) {
       return { outcome: 'UNRESOLVED', group };
     }
+    if (partial && Math.abs(currentLots - remaining) <= tolerance) return { outcome: 'UNCHANGED', group };
     const next = { ...group,
       legs: group.legs.map(current => current === leg ? {
-        ...current, status: 'CLOSED', lots: 0, closedAt: observedAt,
-        lastBrokerObservedAt: observedAt, lastBrokerStatus: 'CLOSURE_RECONCILED',
-        lastBrokerSourceVersion: 'FULL_BROKER_CLOSE_EVIDENCE',
+        ...current, status: full ? 'CLOSED' : 'OPEN', lots: remaining,
+        ...(full ? { closedAt: observedAt } : {}),
+        lastBrokerObservedAt: observedAt, lastBrokerStatus: full ? 'CLOSURE_RECONCILED' : 'PARTIAL_CLOSURE_RECONCILED',
+        lastBrokerSourceVersion: full ? 'FULL_BROKER_CLOSE_EVIDENCE' : 'CUMULATIVE_BROKER_CLOSE_EVIDENCE',
         lastBrokerSnapshotFingerprint: null,
         brokerDealIds: [...new Set([...(current.brokerDealIds || []).map(String), ...dealIds])],
       } : current),
