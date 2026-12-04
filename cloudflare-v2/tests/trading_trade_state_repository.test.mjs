@@ -110,6 +110,10 @@ test('broker observation fast path updates one leg and journals it without rewri
   assert.equal(row.last_broker_source_version, 'broker-v3');
   assert.equal(row.last_broker_snapshot_fingerprint, 'p1|1.105|1.2');
   assert.equal(Number(row.stop_loss), 1.105);
+  const [candidate] = await store.listBrokerTpProtectionCandidates({ pageSize: 10 });
+  assert.equal(candidate.lastBrokerStatus, 'PROTECTION_CHANGED');
+  assert.equal(candidate.lastBrokerSourceVersion, 'broker-v3');
+  assert.equal(candidate.lastBrokerSnapshotFingerprint, 'p1|1.105|1.2');
   const journalCount = setup.sqlite.prepare(`SELECT COUNT(*) AS n FROM trading_replication_journal`).get().n;
   assert.equal(journalCount, 2);
   const stale = await store.recordBrokerObservation(group.workspaceId, group.id, group.legs[0].legId, {
