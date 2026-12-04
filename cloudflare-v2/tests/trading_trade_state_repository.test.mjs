@@ -397,3 +397,26 @@ test('D1 maintenance DO route persists exact closure and outbox without touching
   assert.equal(setup.sqlite.prepare("SELECT status FROM destination_deliveries WHERE id='historic'").get().status, 'FAILED');
   setup.sqlite.close();
 });
+
+test('historical closure discovery is evidence-based, tenant scoped, read only and paginated', async () => {
+  const setup = testStore();
+  const store = createTradingTradeStatePersistence({ authority: setup.authority });
+  const legs = [
+    { ...group.legs[0], lastBrokerObservedAt: 1770000000000, lastBrokerStatus: 'ACTIVITY_CONFIRMED', lastBrokerSourceVersion: 'STOP_LOSS' },
+    { ...group.legs[0], legId: 'manual', targetIndex: 2, brokerPositionId: 'p2', lastBrokerObservedAt: 1770000001000, lastBrokerStatus: 'ACTIVITY_CONFIRMED', lastBrokerSourceVersion: 'MANUAL' },
+    { ...group.legs[0], legId: 'partial', targetIndex: 3, brokerPositionId: 'p3', lastBrokerObservedAt: 1770000002000, lastBrokerStatus: 'ACTIVITY_CONFIRMED', lastBrokerSourceVersion: 'PARTIAL_MANUAL' },
+    { ...group.legs[0], legId: 'old-open', targetIndex: 4, brokerPositionId: 'p4' },
+    { ...group.legs[0], legId: 'closed', targetIndex: 5, brokerPositionId: 'p5', status: 'CLOSED', lastBrokerObservedAt: 1770000000000, lastBrokerStatus: 'ACTIVITY_CONFIRMED', lastBrokerSourceVersion: 'STOP_LOSS' },
+  ];
+  await store.saveGroup({ ...group, createdAt: Date.now(), updatedAt: Date.now(), legs });
+  const before = setup.sqlite.prepare('SELECT COUNT(*) AS n FROM trading_replication_journal').get().n;
+  const first = await store.listHistoricalClosureCandidates({ workspaceId: group.workspaceId, pageSize: 1 });
+  const second = await store.listHistoricalClosureCandidates({ workspaceId: group.workspaceId, pageSize: 1, afterId: first.nextCursor });
+  const end = await store.listHistoricalClosureCandidates({ workspaceId: group.workspaceId, pageSize: 1, afterId: second.nextCursor });
+  assert.deepEqual([...first.candidates,...second.candidates].map(r=>r.broker_position_id).sort(),['p2','position-1']);
+  assert.equal(end.candidates.length,0);
+  assert.equal((await store.listHistoricalClosureCandidates({ workspaceId:'other' })).candidates.length,0);
+  assert.equal(setup.sqlite.prepare('SELECT COUNT(*) AS n FROM trading_replication_journal').get().n,before);
+  assert.equal(setup.sqlite.prepare("SELECT COUNT(*) AS n FROM position_legs WHERE status='OPEN'").get().n,4);
+  setup.sqlite.close();
+});

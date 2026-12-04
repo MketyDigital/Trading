@@ -268,6 +268,36 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
   }
 
   /**
+   * Read-only discovery of suspected terminal positions. No date predicate:
+   * broker activity evidence, not age, selects candidates. The row identity
+   * and version are captured for a later separately authorized CAS repair.
+   * This query does not prove closure, and is never used to exclude a leg
+   * from normal monitoring.
+   */
+  async function listHistoricalClosureCandidates({ workspaceId, afterId = null, pageSize = 100 } = {}) {
+    if (!String(workspaceId || '').trim()) throw new TypeError('workspaceId is required');
+    await verifyTradingStorageAuthority(authority, { postgresDatabase });
+    const d1 = authority.kind === 'd1';
+    const schema = d1 ? '' : 'trading_storage.';
+    const params = [String(workspaceId)];
+    const slot = value => { params.push(value); return d1 ? '?' : '$' + params.length; };
+    const cursor = afterId == null ? '' : `AND l.id > ${slot(String(afterId))}`;
+    const limit = slot(Math.max(1, Math.min(200, Math.trunc(Number(pageSize)) || 100)));
+    const sql = `SELECT l.id AS row_id, l.workspace_id, l.runtime_leg_id, l.broker_position_id,
+      l.status AS leg_status, l.updated_at AS leg_updated_at, l.last_broker_observed_at,
+      l.last_broker_status, l.last_broker_source_version, l.remaining_lots,
+      g.runtime_group_id, g.trade_account_id, g.status AS group_status, g.updated_at AS group_updated_at
+      FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id AND g.workspace_id=l.workspace_id
+      WHERE l.workspace_id=${d1?'?':'$1'} AND l.status='OPEN' AND l.broker_position_id IS NOT NULL
+      AND ((l.last_broker_status='ACTIVITY_CONFIRMED' AND l.last_broker_source_version IN ('STOP_LOSS','MANUAL','TAKE_PROFIT'))
+        OR l.last_broker_status='TP_CONFIRMED') ${cursor}
+      ORDER BY l.id ASC LIMIT ${limit}`;
+    const rows = d1 ? (await authority.binding.prepare(sql).bind(...params).all()).results || []
+      : (await postgresDatabase.query(sql, params)).rows || [];
+    return { candidates: rows, nextCursor: rows.length ? String(rows[rows.length-1].row_id) : null };
+  }
+
+  /**
    * Persist broker observation evidence without rewriting the full position
    * group. The runtime calls this only after TradeStateStore has validated the
    * observation and rejected same/older timestamps.
@@ -431,5 +461,5 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     return { eligible: true };
   }
 
-  return { saveGroup, loadGroup, loadActive, listPendingOrderLifecycles, hasSourceEventGroup, listBrokerTpProtectionCandidates, recordBrokerObservation, checkBrokerActivityRepairEligibility };
+  return { saveGroup, loadGroup, loadActive, listPendingOrderLifecycles, hasSourceEventGroup, listBrokerTpProtectionCandidates, recordBrokerObservation, checkBrokerActivityRepairEligibility, listHistoricalClosureCandidates };
 }
