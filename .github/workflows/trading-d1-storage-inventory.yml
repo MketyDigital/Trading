@@ -1,0 +1,39 @@
+name: Trading D1 Storage Inventory
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/trading-d1-storage-inventory.yml
+      - .github/scripts/trading_d1_storage_inventory.mjs
+permissions:
+  contents: read
+concurrency:
+  group: trading-d1-storage-inventory
+  cancel-in-progress: false
+jobs:
+  inventory:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 10
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Collect aggregate production storage inventory (SELECT only)
+        run: node .github/scripts/trading_d1_storage_inventory.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trading-d1-storage-inventory-${{ github.run_id }}
+          path: trading-d1-storage-inventory.json
+          retention-days: 90
+          if-no-files-found: error
