@@ -445,7 +445,7 @@ test('PostgreSQL stale whole-group save fails before rewriting legs or appending
   const db={async transaction(fn){return fn(async(sql,values)=>{calls.push(sql);
     if(sql.includes('authority_control'))return{rows:[{active_authority:'postgres',authority_epoch:1,writes_fenced:false}]};
     if(sql.includes('INSERT INTO trading_storage.position_groups'))return{rows:[{id:'group-db'}]};
-    if(sql.includes("last_broker_status='CLOSURE_RECONCILED' FOR UPDATE"))return{rows:[{runtime_leg_id:group.legs[0].legId,broker_position_id:'position-1',last_broker_observed_at:new Date(),closed_at:new Date(),last_broker_source_version:'FULL_BROKER_CLOSE_EVIDENCE',broker_deal_ids:['exit']}]};
+    if(sql.includes("last_broker_status='CLOSURE_RECONCILED') OR substr"))return{rows:[{runtime_leg_id:group.legs[0].legId,broker_position_id:'position-1',last_broker_observed_at:new Date(),closed_at:new Date(),last_broker_source_version:'FULL_BROKER_CLOSE_EVIDENCE',broker_deal_ids:['exit']}]};
     throw Error('unexpected query');
   });}};
   const store=createTradingTradeStatePersistence({authority:{kind:'postgres',authorityEpoch:1},postgresDatabase:db});
@@ -568,5 +568,40 @@ test('one-time historical DO route is separate from normal scheduler flag and pr
  const saved=await store.loadGroup(group.workspaceId,group.id);
  assert.equal(saved.legs[0].status,'CLOSED');assert.equal(saved.legs[1].status,'OPEN');assert.equal(Number(saved.legs[1].stopLoss),159.9);
  assert.deepEqual(setup.sqlite.prepare("SELECT control_key,enabled FROM trading_runtime_controls ORDER BY control_key").all(),controls);
+ setup.sqlite.close();
+});
+
+test('owner retirement protects exact tickets, preserves broker evidence, pending orders and stale writes',async()=>{
+ const setup=testStore(),store=createTradingTradeStatePersistence({authority:setup.authority}),at=Date.now()-10000;
+ const original={...group,createdAt:at,updatedAt:at,legs:[
+  {...group.legs[0],brokerPositionId:'keep',lots:0.18},
+  {...group.legs[0],legId:'stale-open',targetIndex:2,brokerPositionId:'old',executedLots:0.02,lastBrokerObservedAt:at,lastBrokerStatus:'ACTIVITY_CONFIRMED',brokerDealIds:['prior']},
+  {...group.legs[0],legId:'stale-pending',targetIndex:3,status:'PENDING',brokerPositionId:null,brokerOrderId:'old-order'},
+  {...group.legs[0],legId:'keep-pending',targetIndex:4,status:'PENDING',brokerPositionId:null,brokerOrderId:'keep-order'}
+ ]};
+ await store.saveGroup(original);
+ const cache=new Map(), state={storage:{async get(k){return structuredClone(cache.get(k));},async put(k,v){cache.set(k,structuredClone(v));},async list({prefix=''}={}){return new Map([...cache].filter(([k])=>k.startsWith(prefix)));}}};
+ const env={DB:setup.binding,TRADING_STORAGE_RUNTIME_ENABLED:'true',TRADING_STORAGE_AUTHORITY:'d1',TRADING_STORAGE_AUTHORITY_EPOCH:'1',TRADE_STATE_INTERNAL_TOKEN:'fixture',OWNER_STATE_RETIREMENT_ENABLED:'true'};
+ const node=new TradeStateNode(state,env);
+ const manifest=original.legs.slice(1,3).map(l=>({legId:l.legId,status:l.status,lots:l.lots,brokerPositionId:l.brokerPositionId,brokerOrderId:l.brokerOrderId,originatingOrderId:l.originatingOrderId}));
+ const payload={confirmStateOnly:true,tradeAccountId:group.tradeAccountId,snapshotAt:at+1,protectedTickets:['keep','keep-order','p3','p4','p5','p6'],manifest};
+ const call=body=>node.fetch(new Request('https://internal/groups/'+encodeURIComponent(group.id)+'/owner-retire',{method:'POST',headers:{'content-type':'application/json','x-mkety-internal-token':'fixture','x-mkety-workspace-id':group.workspaceId},body:JSON.stringify(body)}));
+ const before=setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n;
+ setup.sqlite.exec("INSERT INTO destination_deliveries(id,workspace_id,destination_type,destination_ref,idempotency_key,status) VALUES ('busy','workspace-1','mt5','trade-account:account-1','busy','PENDING')");
+ assert.equal((await (await call(payload)).json()).outcome,'STALE');
+ setup.sqlite.exec("UPDATE destination_deliveries SET status='FAILED',failure_class='TERMINAL' WHERE id='busy'");
+ assert.equal((await (await call({...payload,manifest:[...manifest,original.legs[0]]})).json()).outcome,'STALE');
+ assert.deepEqual(await (await call(payload)).json(),{outcome:'APPLIED',retired:2});
+ const saved=await store.loadGroup(group.workspaceId,group.id);
+ assert.equal(saved.status,'OPEN');assert.equal(saved.legs[0].lots,0.18);
+ assert.equal(saved.legs[1].status,'CLOSED');assert.equal(saved.legs[1].executedLots,0.02);
+ assert.equal(saved.legs[1].lastBrokerStatus,'ACTIVITY_CONFIRMED');assert.deepEqual(saved.legs[1].brokerDealIds,['prior']);assert.equal(saved.legs[1].closedAt,undefined);
+ assert.equal(saved.legs[2].status,'CANCELLED');assert.equal(saved.legs[2].brokerOrderId,'old-order');
+ assert.equal(saved.legs[3].status,'PENDING');assert.equal(saved.legs[3].lots,0.02);
+ assert.equal(setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n,before+1);
+ await assert.rejects(store.saveGroup(original),/RECONCILED_TERMINAL_LEG_CONFLICT/);
+ assert.equal((await store.recordBrokerObservation(group.workspaceId,group.id,'stale-open',{observedAt:Date.now(),status:'UNRESOLVED'})).outcome,'STALE');
+ await store.saveGroup({...saved,updatedAt:Date.now()+1,legs:saved.legs.map(l=>l.legId==='keep-pending'?{...l,stopLoss:158}:l)});
+ assert.equal(Number((await store.loadGroup(group.workspaceId,group.id)).legs[3].stopLoss),158);
  setup.sqlite.close();
 });

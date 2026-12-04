@@ -101,7 +101,7 @@ export class TradeStateNode {
 
   async fetch(request) {
     if (!this.authorized(request)) return json({ error: 'unauthorized' }, 401);
-    if (this.env.BROKER_ACTIVITY_HISTORICAL_REPAIR_ENABLED !== 'true'
+    if (this.env.OWNER_STATE_RETIREMENT_ENABLED !== 'true' && this.env.BROKER_ACTIVITY_HISTORICAL_REPAIR_ENABLED !== 'true'
       && (this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED !== 'true' || this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY !== 'true')) return this.handleStateRequest(request);
     // Online repair shares the existing workspace DO with its normal writers.
     // Serialize only the local state RPCs, never broker or Telegram network
@@ -143,6 +143,14 @@ export class TradeStateNode {
     }
 
     const { store } = this.runtimeForWorkspace(headerWorkspaceId);
+    const retirementMatch=path.match(/^\/groups\/([^/]+)\/owner-retire$/);
+    if(method==='POST'&&retirementMatch){
+      if(this.env.OWNER_STATE_RETIREMENT_ENABLED!=='true'||!storageRuntimeEnabled(this.env))return json({error:'owner retirement disabled'},403);
+      if(!headerWorkspaceId)return json({error:'workspace header required'},400);
+      const payload=await body(request);
+      if(payload?.confirmStateOnly!==true)return json({error:'state only confirmation required'},400);
+      return json(await store.retireOwnerConfirmedLegs(decodeURIComponent(retirementMatch[1]),payload));
+    }
     const activityRepairMatch = path.match(/^\/groups\/([^/]+)\/legs\/([^/]+)\/(reconcile-broker-activity|reconcile-historical-closure)$/);
     if (method === 'POST' && activityRepairMatch) {
       if (!headerWorkspaceId) return json({ error: 'workspace header required' }, 400);

@@ -78,13 +78,16 @@ function d1TerminalGuard(rows) {
     sql: `NOT EXISTS (
       SELECT 1 FROM position_legs l JOIN position_groups g ON g.id=l.position_group_id
       WHERE g.workspace_id=? AND g.runtime_group_id=?
-        AND l.status='CLOSED' AND l.last_broker_status='CLOSURE_RECONCILED'
+        AND ((l.status='CLOSED' AND l.last_broker_status='CLOSURE_RECONCILED') OR substr(COALESCE(l.failure_code,''),1,14)='OWNER_RETIRED:')
         AND NOT EXISTS (
           SELECT 1 FROM json_each(?) incoming
           WHERE json_extract(incoming.value,'$.runtime_leg_id')=l.runtime_leg_id
-            AND json_extract(incoming.value,'$.status')='CLOSED'
-            AND json_extract(incoming.value,'$.last_broker_status')='CLOSURE_RECONCILED'
-            AND json_extract(incoming.value,'$.broker_position_id')=l.broker_position_id
+            AND json_extract(incoming.value,'$.status')=l.status
+            AND json_extract(incoming.value,'$.last_broker_status') IS l.last_broker_status
+            AND json_extract(incoming.value,'$.failure_code') IS l.failure_code
+            AND json_extract(incoming.value,'$.broker_position_id') IS l.broker_position_id
+            AND json_extract(incoming.value,'$.broker_order_id') IS l.broker_order_id
+            AND json_extract(incoming.value,'$.originating_order_id') IS l.originating_order_id
             AND CAST(json_extract(incoming.value,'$.lots') AS REAL)=0
             AND CAST(json_extract(incoming.value,'$.remaining_lots') AS REAL)=0
             AND json_extract(incoming.value,'$.last_broker_observed_at') IS l.last_broker_observed_at
@@ -100,19 +103,21 @@ function d1TerminalGuard(rows) {
 async function assertPostgresTerminalGuard(query, groupId, legs) {
   // The group upsert already acquired its row lock in this transaction.
   // An error rolls back the group update before any sibling leg is changed.
-  const result = await query(`SELECT runtime_leg_id, broker_position_id, last_broker_observed_at,
+  const result = await query(`SELECT runtime_leg_id, status, failure_code, broker_order_id, originating_order_id, last_broker_status, broker_position_id, last_broker_observed_at,
     closed_at,last_broker_source_version,broker_deal_ids
-    FROM trading_storage.position_legs WHERE position_group_id=$1 AND status='CLOSED'
-      AND last_broker_status='CLOSURE_RECONCILED' FOR UPDATE`, [groupId]);
+    FROM trading_storage.position_legs WHERE position_group_id=$1 AND ((status='CLOSED' AND last_broker_status='CLOSURE_RECONCILED') OR substr(COALESCE(failure_code,''),1,14)='OWNER_RETIRED:') FOR UPDATE`, [groupId]);
   const stamp = v => v == null ? null : new Date(v).getTime();
   for (const old of result.rows || []) {
     const leg = legs.find(item => String(item.runtime_leg_id) === String(old.runtime_leg_id));
-    if (!leg || leg.status !== 'CLOSED' || leg.last_broker_status !== 'CLOSURE_RECONCILED'
+    if (!leg || leg.status !== (old.status??'CLOSED') || (leg.last_broker_status??null) !== (Object.hasOwn(old,'last_broker_status')?old.last_broker_status:'CLOSURE_RECONCILED')
+      || (leg.failure_code??null)!==(old.failure_code??null)
+      || String(leg.broker_order_id??'')!==String(old.broker_order_id??'')
+      || String(leg.originating_order_id??'')!==String(old.originating_order_id??'')
       || String(leg.broker_position_id) !== String(old.broker_position_id)
       || Number(leg.lots) !== 0 || Number(leg.remaining_lots) !== 0
       || stamp(leg.last_broker_observed_at) !== stamp(old.last_broker_observed_at)
       || stamp(leg.closed_at) !== stamp(old.closed_at)
-      || leg.last_broker_source_version !== old.last_broker_source_version
+      || (leg.last_broker_source_version??null) !== (old.last_broker_source_version??null)
       || JSON.stringify(leg.broker_deal_ids) !== JSON.stringify(old.broker_deal_ids)) {
       throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
     }
@@ -196,7 +201,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
   if (!authority || !['d1', 'postgres'].includes(authority.kind)) throw new TypeError('Resolved D1 or PostgreSQL authority is required');
   if (authority.kind === 'postgres' && !postgresDatabase) throw new TypeError('Connected PostgreSQL database is required');
 
-  async function saveGroup(group, { expectedVersion = null, onlineRepair = null } = {}) {
+  async function saveGroup(group, { expectedVersion = null, onlineRepair = null, ownerRetirement = false } = {}) {
     if (expectedVersion !== null && (typeof expectedVersion !== 'string' || !expectedVersion || expectedVersion.length > 250000)) throw new Error('INVALID_TRADE_STATE_REPAIR_VERSION');
     const rows = groupToPersistenceRows(group);
     const onlineGuard = onlineRepair ? onlineClosureGuard(authority.kind==='d1',group.workspaceId,group.id,
@@ -205,6 +210,16 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
       && l.broker_position_id===String(onlineRepair.brokerPositionId) && l.status==='CLOSED' && l.last_broker_status==='CLOSURE_RECONCILED'))) {
       throw new Error('ONLINE_CLOSURE_NOT_ELIGIBLE');
     }
+    // An owner retirement must not race a broker delivery that is still
+    // in flight, retryable or awaiting state binding. Existing terminal
+    // delivery history is not altered.
+    if(ownerRetirement && expectedVersion===null)throw Error('OWNER_RETIREMENT_VERSION_REQUIRED');
+    const retirementGuard = ownerRetirement ? {
+      sql: authority.kind==='d1'
+        ? `NOT EXISTS(SELECT 1 FROM destination_deliveries WHERE workspace_id=? AND destination_type IN ('mt5','ctrader') AND (destination_ref IS NULL OR destination_ref IN (?,?)) AND (status IN ('PENDING','RETRYABLE','UNCERTAIN','RUNNING','PROCESSING','IN_FLIGHT') OR failure_class='STATE_BINDING_PENDING'))`
+        : `NOT EXISTS(SELECT 1 FROM trading_storage.destination_deliveries WHERE workspace_id=$1 AND destination_type IN ('mt5','ctrader') AND (destination_ref IS NULL OR destination_ref IN ($2,$3)) AND (status IN ('PENDING','RETRYABLE','UNCERTAIN','RUNNING','PROCESSING','IN_FLIGHT') OR failure_class='STATE_BINDING_PENDING'))`,
+      values:[String(group.workspaceId),String(group.tradeAccountId),'trade-account:'+String(group.tradeAccountId)]
+    }:null;
     const event = {
       authorityEpoch: authority.authorityEpoch,
       direction: authority.kind === 'd1' ? 'd1_to_postgres' : 'postgres_to_d1',
@@ -232,9 +247,9 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
       ))];
       const versionCheck = expectedVersion === null ? '' : ` AND EXISTS(SELECT 1 FROM position_groups g WHERE g.workspace_id=? AND g.runtime_group_id=? AND ${d1RepairVersionSql}=?)`;
       const versionValues = expectedVersion === null ? [] : [rows.group.workspace_id,rows.group.runtime_group_id,expectedVersion];
-      const guardSql = `${authoritySql} AND (${terminalGuard.sql})${versionCheck}${onlineGuard ? ` AND (${onlineGuard.sql})` : ''}`;
+      const guardSql = `${authoritySql} AND (${terminalGuard.sql})${versionCheck}${onlineGuard ? ` AND (${onlineGuard.sql})` : ''}${retirementGuard ? ` AND (${retirementGuard.sql})` : ''}`;
       const journal = prepareD1ReplicationAppendStatements(authority.binding, event, {
-        now: () => now(), guardSql, guardValues: [authority.authorityEpoch, ...terminalGuard.values, ...versionValues, ...(onlineGuard?.values || [])],
+        now: () => now(), guardSql, guardValues: [authority.authorityEpoch, ...terminalGuard.values, ...versionValues, ...(onlineGuard?.values || []),...(retirementGuard?.values || [])],
       });
       const results = await authority.binding.batch(claimGuard ? [...journal.statements,...statements] : [...statements,...journal.statements]);
       if (claimGuard && Number(results?.[1]?.meta?.changes || 0) !== 1) {
@@ -259,6 +274,10 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
           const currentLegs = (await query(`SELECT to_jsonb(l) AS raw_leg FROM trading_storage.position_legs l
             WHERE position_group_id=$1 ORDER BY id FOR UPDATE`,[current.id])).rows?.map(r=>r.raw_leg) || [];
           if (pgRepairVersion(current,currentLegs) !== expectedVersion) throw new Error('TRADE_STATE_REPAIR_VERSION_CONFLICT');
+        }
+        if(retirementGuard){
+          const ok=(await query(`SELECT (${retirementGuard.sql}) AS eligible`,retirementGuard.values)).rows?.[0];
+          if(ok?.eligible!==true)throw Error('TRADE_STATE_REPAIR_VERSION_CONFLICT');
         }
         if (onlineGuard) {
           // Lock the account during the conditional repair. Follower links and
@@ -528,6 +547,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
           AND runtime_leg_id = ?
           AND (last_broker_observed_at IS NULL OR last_broker_observed_at < ?)
           AND NOT (status='CLOSED' AND COALESCE(last_broker_status,'')='CLOSURE_RECONCILED')
+          AND substr(COALESCE(failure_code,''),1,14)<>'OWNER_RETIRED:'
           AND EXISTS (
             SELECT 1 FROM trading_storage_control
             WHERE singleton_id = 1 AND active_authority = 'd1'
@@ -590,6 +610,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
           AND g.runtime_group_id = $${groupParam} AND l.runtime_leg_id = $${legParam}
           AND (l.last_broker_observed_at IS NULL OR l.last_broker_observed_at < $${observedParam})
           AND NOT (l.status='CLOSED' AND COALESCE(l.last_broker_status,'')='CLOSURE_RECONCILED')
+          AND substr(COALESCE(l.failure_code,''),1,14)<>'OWNER_RETIRED:'
         RETURNING l.id
       `, values);
       if (!updated.rows?.[0]?.id) return { outcome: 'STALE' };

@@ -54,6 +54,22 @@ export async function handleMketyAdminTradeRepairRequest(request, env = {}, {
 
   const body = await readJson(request);
   if (body === null) return json({ ok: false, reason: 'INVALID_JSON' }, 400);
+  if(groupId==='owner-retirement'){
+    if(env.OWNER_STATE_RETIREMENT_ENABLED!=='true'||!persistenceRuntime)return json({ok:false,reason:'OWNER_RETIREMENT_DISABLED'},403);
+    if(body.confirmStateOnly!==true||!body.workspaceId||!body.groupId||!body.tradeAccountId)return json({ok:false,reason:'STATE_ONLY_CONFIRMATION_REQUIRED'},400);
+    try{
+      const ns=env.TRADE_STATE_NAMESPACE, token=String(env.TRADE_STATE_INTERNAL_TOKEN||'');
+      if(!token||!ns?.idFromName||!ns?.get)throw Error('STATE_UNAVAILABLE');
+      const stub=ns.get(ns.idFromName(String(body.workspaceId)));
+      const response=await stub.fetch('https://trade-state.internal/groups/'+encodeURIComponent(body.groupId)+'/owner-retire',{
+        method:'POST',headers:{'content-type':'application/json','x-mkety-internal-token':token,'x-mkety-workspace-id':String(body.workspaceId)},
+        body:JSON.stringify(body)
+      });
+      if(!response.ok)throw Error('STATE_UNAVAILABLE');
+      const result=await response.json();
+      return json({ok:true,outcome:result.outcome,retired:result.retired});
+    }catch{return json({ok:false,reason:'OWNER_RETIREMENT_UNAVAILABLE'},503);}
+  }
   if (groupId === 'historical-closures') {
     if (env.BROKER_ACTIVITY_HISTORICAL_REPAIR_ENABLED !== 'true' || !persistenceRuntime) return json({ok:false,reason:'HISTORICAL_REPAIR_DISABLED'},403);
     if (!['discover','verify','apply'].includes(body.mode) || (body.mode==='apply' && body.confirmStateOnly!==true)) return json({ok:false,reason:'STATE_ONLY_CONFIRMATION_REQUIRED'},400);
