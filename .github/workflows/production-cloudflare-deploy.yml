@@ -457,3 +457,27 @@ jobs:
           echo "Broker deployment capability: enabled"
           if [ -n "$PRODUCTION_CTRADER_CBOT_GATEWAY_URL" ]; then echo "Shared cTrader/MT5 gateway: configured"; else echo "Shared cTrader/MT5 gateway: not configured"; fi
           echo "Persisted owner broker switch: preserved (see verification step)"
+
+
+  # Explicit one-time owner-authorized release only, never on ordinary deployments,
+  # workflow reruns, PRs or recurring schedules. Requires completed production
+  # health and persisted-control checks in the deployment job.
+  historical-closure-once:
+    needs: deploy-paid-access-code-dashboard
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && contains(github.event.head_commit.message, '[state-only-history-cleanup]') }}
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify finite manifest and retire only broker-confirmed standalone closures
+        env:
+          MKETY_HISTORY_ADMIN_SECRET: ${{ secrets.MKETY_TRADING_ADMIN_SECRET }}
+          MKETY_HISTORY_CONFIRM_STATE_ONLY: 'true'
+        run: node cloudflare-v2/scripts/one_time_historical_closure_repair.mjs

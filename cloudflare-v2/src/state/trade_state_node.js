@@ -101,7 +101,8 @@ export class TradeStateNode {
 
   async fetch(request) {
     if (!this.authorized(request)) return json({ error: 'unauthorized' }, 401);
-    if (this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED !== 'true' || this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY !== 'true') return this.handleStateRequest(request);
+    if (this.env.BROKER_ACTIVITY_HISTORICAL_REPAIR_ENABLED !== 'true'
+      && (this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED !== 'true' || this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY !== 'true')) return this.handleStateRequest(request);
     // Online repair shares the existing workspace DO with its normal writers.
     // Serialize only the local state RPCs, never broker or Telegram network
     // requests. Different workspace objects remain independent.
@@ -142,15 +143,17 @@ export class TradeStateNode {
     }
 
     const { store } = this.runtimeForWorkspace(headerWorkspaceId);
-    const activityRepairMatch = path.match(/^\/groups\/([^/]+)\/legs\/([^/]+)\/reconcile-broker-activity$/);
+    const activityRepairMatch = path.match(/^\/groups\/([^/]+)\/legs\/([^/]+)\/(reconcile-broker-activity|reconcile-historical-closure)$/);
     if (method === 'POST' && activityRepairMatch) {
       if (!headerWorkspaceId) return json({ error: 'workspace header required' }, 400);
-      const online = this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED === 'true';
+      const historical = activityRepairMatch[3]==='reconcile-historical-closure';
+      if (historical && this.env.BROKER_ACTIVITY_HISTORICAL_REPAIR_ENABLED !== 'true') return json({error:'historical reconciliation disabled'},403);
+      const online = historical || this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED === 'true';
       const maintenance = this.env.BROKER_ACTIVITY_RECONCILIATION_MODE === 'maintenance'
         && this.env.BROKER_ACTIVITY_RECONCILIATION_DRAINED === 'true'
         && this.env.BROKER_ACTIVITY_RECONCILIATION_APPLY === 'true';
       if (!storageRuntimeEnabled(this.env) || (!online && !maintenance)) return json({ error: 'broker reconciliation disabled' }, 403);
-      if (online && this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY !== 'true') return json({ error: 'online reconciliation apply disabled' },403);
+      if (online && !historical && this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY !== 'true') return json({ error: 'online reconciliation apply disabled' },403);
       const payload = await body(request);
       if (!payload?.tradeAccountId || !payload?.brokerPositionId || !payload?.snapshot) return json({ error: 'closure evidence required' }, 400);
       const groupId = decodeURIComponent(activityRepairMatch[1]);

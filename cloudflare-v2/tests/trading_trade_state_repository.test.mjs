@@ -534,3 +534,39 @@ test('online DO repair keeps normal controls and sibling writes intact, and repl
   assert.deepEqual(setup.sqlite.prepare("SELECT control_key,enabled FROM trading_runtime_controls ORDER BY control_key").all(),controls);
   setup.sqlite.close();
 });
+
+test('owner historical manifest enumerates exact open legs only, with stable cursor and no writes',async()=>{
+ const setup=testStore(),store=createTradingTradeStatePersistence({authority:setup.authority});
+ await store.saveGroup({...group,legs:[group.legs[0],{...group.legs[0],legId:'old-open',targetIndex:2,brokerPositionId:'p2'},{...group.legs[0],legId:'pending',targetIndex:3,status:'PENDING',brokerPositionId:null,brokerOrderId:'o1'},{...group.legs[0],legId:'closed',targetIndex:4,status:'CLOSED',brokerPositionId:'p4'}]});
+ const before=setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n;
+ const a=await store.listHistoricalRepairManifestPage({pageSize:1}),b=await store.listHistoricalRepairManifestPage({pageSize:1,afterId:a.nextCursor});
+ assert.deepEqual([...a.candidates,...b.candidates].map(x=>x.brokerPositionId).sort(),['p2','position-1']);
+ assert.equal((await store.listHistoricalRepairManifestPage({rowId:a.candidates[0].rowId})).candidates[0].legId,a.candidates[0].legId);
+ assert.equal((await store.listHistoricalRepairManifestPage({afterId:b.nextCursor})).candidates.length,0);
+ assert.equal(setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n,before);
+ setup.sqlite.close();
+});
+
+test('one-time historical DO route is separate from normal scheduler flag and preserves active sibling and controls',async()=>{
+ const setup=testStore();
+ setup.sqlite.exec(readFileSync(new URL('../db/d1-migrations/0004_account_followers.sql',import.meta.url),'utf8'));
+ setup.sqlite.exec("UPDATE trade_accounts SET server_name='Demo' WHERE id='account-1'");
+ setup.sqlite.exec("UPDATE trading_runtime_controls SET enabled=1");
+ const controls=setup.sqlite.prepare("SELECT control_key,enabled FROM trading_runtime_controls ORDER BY control_key").all();
+ const store=createTradingTradeStatePersistence({authority:setup.authority}),at=Date.now();
+ await store.saveGroup({...group,createdAt:at-10000,updatedAt:at-1000,legs:[{...group.legs[0],executedLots:0.02},{...group.legs[0],legId:'sibling',targetIndex:2,brokerPositionId:'p2'}]});
+ const data=new Map(),state={storage:{async get(k){return structuredClone(data.get(k));},async put(k,v){data.set(k,structuredClone(v));},async list({prefix=''}={}){return new Map([...data].filter(([k])=>k.startsWith(prefix)));}}};
+ const env={DB:setup.binding,TRADING_STORAGE_RUNTIME_ENABLED:'true',TRADING_STORAGE_AUTHORITY:'d1',TRADING_STORAGE_AUTHORITY_EPOCH:'1',TRADE_STATE_INTERNAL_TOKEN:'test-only',BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED:'false',BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY:'false'};
+ const payload={tradeAccountId:group.tradeAccountId,brokerPositionId:'position-1',observedAt:at,snapshot:{accountId:'123',serverName:'Demo',environment:'demo',isLive:false,positionId:'position-1',isOpen:false,initialLots:0.02,closedLots:0.02,deals:[{dealId:'exit',positionId:'position-1',lots:0.02,entry:'OUT',reason:'SL'}]}};
+ const request=(legId,suffix,body)=>new Request('https://state.internal/groups/'+encodeURIComponent(group.id)+'/legs/'+encodeURIComponent(legId)+'/'+suffix,{method:'POST',headers:{'content-type':'application/json','x-mkety-internal-token':'test-only','x-mkety-workspace-id':group.workspaceId},body:JSON.stringify(body)});
+ const disabled=new TradeStateNode(state,env);
+ assert.equal((await disabled.fetch(request(group.legs[0].legId,'reconcile-historical-closure',payload))).status,403);
+ const node=new TradeStateNode(state,{...env,BROKER_ACTIVITY_HISTORICAL_REPAIR_ENABLED:'true'});
+ assert.equal((await node.fetch(request(group.legs[0].legId,'reconcile-broker-activity',payload))).status,403);
+ const [repair,bind]=await Promise.all([node.fetch(request(group.legs[0].legId,'reconcile-historical-closure',payload)),node.fetch(request('sibling','execution',{actionType:'MODIFY_POSITION',stopLoss:159.9,nowMs:at+200}))]);
+ assert.equal((await repair.json()).outcome,'APPLIED');assert.equal(bind.status,200);
+ const saved=await store.loadGroup(group.workspaceId,group.id);
+ assert.equal(saved.legs[0].status,'CLOSED');assert.equal(saved.legs[1].status,'OPEN');assert.equal(Number(saved.legs[1].stopLoss),159.9);
+ assert.deepEqual(setup.sqlite.prepare("SELECT control_key,enabled FROM trading_runtime_controls ORDER BY control_key").all(),controls);
+ setup.sqlite.close();
+});

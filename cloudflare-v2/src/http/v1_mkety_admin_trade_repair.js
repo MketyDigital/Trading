@@ -1,4 +1,5 @@
 import { repairLivePositionGroup } from '../execution/live_group_repair.js';
+import { runHistoricalClosureBatch } from '../execution/historical_closure_batch.js';
 
 function json(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
@@ -38,6 +39,7 @@ export async function handleMketyAdminTradeRepairRequest(request, env = {}, {
   supabaseFactory = defaultSupabaseFactory,
   persistenceRuntime = null,
   repairFn = repairLivePositionGroup,
+  historicalFn = runHistoricalClosureBatch,
 } = {}) {
   const auth = authorize(request, env);
   if (!auth.ok) return json({ ok: false, reason: auth.reason }, auth.status);
@@ -52,6 +54,12 @@ export async function handleMketyAdminTradeRepairRequest(request, env = {}, {
 
   const body = await readJson(request);
   if (body === null) return json({ ok: false, reason: 'INVALID_JSON' }, 400);
+  if (groupId === 'historical-closures') {
+    if (env.BROKER_ACTIVITY_HISTORICAL_REPAIR_ENABLED !== 'true' || !persistenceRuntime) return json({ok:false,reason:'HISTORICAL_REPAIR_DISABLED'},403);
+    if (!['discover','verify','apply'].includes(body.mode) || (body.mode==='apply' && body.confirmStateOnly!==true)) return json({ok:false,reason:'STATE_ONLY_CONFIRMATION_REQUIRED'},400);
+    try { return json(await historicalFn({env,persistenceRuntime,body})); }
+    catch { return json({ok:false,reason:'HISTORICAL_REPAIR_UNAVAILABLE'},503); }
+  }
   const workspaceId = String(body.workspaceId || body.workspace_id || '').trim();
   if (!workspaceId || !groupId) return json({ ok: false, reason: 'WORKSPACE_AND_GROUP_REQUIRED' }, 400);
   if (body.confirmLive !== true) return json({ ok: false, reason: 'LIVE_CONFIRMATION_REQUIRED' }, 409);
