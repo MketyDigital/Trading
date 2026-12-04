@@ -405,7 +405,7 @@ export function createTradingV1Entrypoint({
           }
           let vipLifecycle;
           if (runVipLifecycle) {
-            const workspaces = await runtime.legacyWorkspaces.listBotEnabled();
+            const workspaces = await runtime.legacyWorkspaces.listBotEnabled({ vipOnly: true });
             let processed = 0;
             for (const workspace of workspaces) {
               if (!workspace.tg_bot_token || !workspace.tg_vip_chat_id) continue;

@@ -641,14 +641,14 @@ async function routedBrokerAccountIds(supabase, workspaceId, sourceId, { event =
     if (!persistenceRuntime.routes || !persistenceRuntime.sourceFeeds || !persistenceRuntime.destinations) {
       throw new Error('TRADING_ROUTING_REPOSITORIES_UNAVAILABLE');
     }
-    const allRoutes = await persistenceRuntime.routes.list(workspaceId);
+    const allRoutes = await (persistenceRuntime.routes.listActiveBySource ? persistenceRuntime.routes.listActiveBySource(workspaceId, trustedSourceId) : persistenceRuntime.routes.list(workspaceId));
     const routes = allRoutes.filter(row => text(row.source_connection_id) === trustedSourceId && (row.is_active === true || Number(row.is_active) === 1));
     const providerFeedId = providerFeedIdFromEvent(event);
     let feedId = null;
     if (providerFeedId) feedId = text((await persistenceRuntime.sourceFeeds.findActiveFeed(workspaceId, trustedSourceId, providerFeedId))?.id) || null;
     const selected = selectAuthorizedRoutesForFeed(routes, feedId);
     const ids = selected.map(row => text(row.destination_id)).filter(Boolean);
-    const destinations = (await persistenceRuntime.destinations.listDestinations(workspaceId)).filter(row => ids.includes(text(row.id)) && String(row.destination_type || '').toLowerCase() === 'broker_account' && (row.is_active === true || Number(row.is_active) === 1));
+    const destinations = (await (persistenceRuntime.destinations.listDestinationsByIds ? persistenceRuntime.destinations.listDestinationsByIds(workspaceId, ids, { activeOnly: true, destinationType: 'broker_account' }) : persistenceRuntime.destinations.listDestinations(workspaceId))).filter(row => ids.includes(text(row.id)) && String(row.destination_type || '').toLowerCase() === 'broker_account' && (row.is_active === true || Number(row.is_active) === 1));
     const byId = new Map(destinations.map(row => [text(row.id), row]));
     const parentRefs = selected.map(route => ({ route, destination: byId.get(text(route.destination_id)) }))
       .filter(({ destination }) => destination)

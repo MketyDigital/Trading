@@ -231,13 +231,18 @@ export function createV1DestinationDeliveryStore(supabase, { persistenceRuntime 
           const feed = await sourceFeeds.findActiveFeed(workspace, source, text(providerFeedId));
           feedId = text(feed?.id) || null;
         }
-        const allRoutes = (await routes.list(workspace)).filter(row => text(row.source_connection_id) === source && (row.is_active === true || Number(row.is_active) === 1));
+        const allRoutes = (await (routes.listActiveBySource ? routes.listActiveBySource(workspace, source) : routes.list(workspace))).filter(row => text(row.source_connection_id) === source && (row.is_active === true || Number(row.is_active) === 1));
         const selectedRoutes = selectAuthorizedRoutesForFeed(allRoutes, feedId);
         const orderedIds = selectedRoutes.map(row => text(row.destination_id)).filter(Boolean);
         if (!orderedIds.length) return [];
-        const destinationRows = (await destinations.listDestinations(workspace)).filter(row => (row.is_active === true || Number(row.is_active) === 1) && orderedIds.includes(text(row.id)));
-        const templates = await destinations.listTemplates(workspace);
-        const connections = await destinations.listConnections(workspace);
+        const destinationRows = (await (destinations.listDestinationsByIds ? destinations.listDestinationsByIds(workspace, orderedIds, { activeOnly: true }) : destinations.listDestinations(workspace))).filter(row => (row.is_active === true || Number(row.is_active) === 1) && orderedIds.includes(text(row.id)));
+        if (!destinationRows.length) return [];
+        const templateIds = destinationRows.map(row => text(row.template_id)).filter(Boolean);
+        const connectionIds = destinationRows.map(row => text(row.credential_connection_id)).filter(Boolean);
+        const templates = destinations.listTemplatesByIds
+          ? await destinations.listTemplatesByIds(workspace, templateIds) : await destinations.listTemplates(workspace);
+        const connections = destinations.listConnectionsByIds
+          ? await destinations.listConnectionsByIds(workspace, connectionIds) : await destinations.listConnections(workspace);
         const templateRows = new Map(templates.map(row => [text(row.id), row]));
         const connectionRows = new Map(connections.filter(row => row.is_active === true || Number(row.is_active) === 1).map(row => [text(row.id), row]));
         const routeRows = new Map(selectedRoutes.map(row => [text(row.destination_id), row]));
