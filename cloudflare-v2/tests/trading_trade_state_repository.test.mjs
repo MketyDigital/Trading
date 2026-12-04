@@ -534,3 +534,15 @@ test('online DO repair keeps normal controls and sibling writes intact, and repl
   assert.deepEqual(setup.sqlite.prepare("SELECT control_key,enabled FROM trading_runtime_controls ORDER BY control_key").all(),controls);
   setup.sqlite.close();
 });
+
+test('owner historical manifest enumerates exact open legs only, with stable cursor and no writes',async()=>{
+ const setup=testStore(),store=createTradingTradeStatePersistence({authority:setup.authority});
+ await store.saveGroup({...group,legs:[group.legs[0],{...group.legs[0],legId:'old-open',targetIndex:2,brokerPositionId:'p2'},{...group.legs[0],legId:'pending',targetIndex:3,status:'PENDING',brokerPositionId:null,brokerOrderId:'o1'},{...group.legs[0],legId:'closed',targetIndex:4,status:'CLOSED',brokerPositionId:'p4'}]});
+ const before=setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n;
+ const a=await store.listHistoricalRepairManifestPage({pageSize:1}),b=await store.listHistoricalRepairManifestPage({pageSize:1,afterId:a.nextCursor});
+ assert.deepEqual([...a.candidates,...b.candidates].map(x=>x.brokerPositionId).sort(),['p2','position-1']);
+ assert.equal((await store.listHistoricalRepairManifestPage({rowId:a.candidates[0].rowId})).candidates[0].legId,a.candidates[0].legId);
+ assert.equal((await store.listHistoricalRepairManifestPage({afterId:b.nextCursor})).candidates.length,0);
+ assert.equal(setup.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n,before);
+ setup.sqlite.close();
+});

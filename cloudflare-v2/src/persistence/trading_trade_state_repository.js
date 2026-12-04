@@ -453,6 +453,28 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     return { candidates: rows, nextCursor: rows.length ? String(rows[rows.length-1].row_id) : null };
   }
 
+  // Owner-only finite manifest: discover all currently OPEN bound positions,
+  // never pending orders. Fresh broker history, not age or stored hints, is
+  // the authority for a later repair. Call only from the authenticated admin
+  // endpoint. A row already retired during the sweep is harmlessly absent.
+  async function listHistoricalRepairManifestPage({ afterId = null, rowId = null, pageSize = 100 } = {}) {
+    await verifyTradingStorageAuthority(authority,{postgresDatabase});
+    const d1=authority.kind==='d1',schema=d1?'':'trading_storage.';
+    const params=[];
+    const slot=value=>{params.push(value);return d1?'?':'$'+params.length;};
+    const filter=rowId!=null ? `AND l.id=${slot(String(rowId))}` : afterId!=null ? `AND l.id>${slot(String(afterId))}`:'';
+    const limit=slot(rowId!=null?1:Math.max(1,Math.min(200,Math.trunc(Number(pageSize))||100)));
+    const sql=`SELECT l.id AS row_id,l.workspace_id,l.runtime_leg_id,l.broker_position_id,l.created_at,
+      g.runtime_group_id,g.trade_account_id,g.canonical_symbol,g.side,g.created_at AS group_created_at
+      FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id AND g.workspace_id=l.workspace_id
+      WHERE l.status='OPEN' AND l.broker_position_id IS NOT NULL ${filter} ORDER BY l.id ASC LIMIT ${limit}`;
+    const rows=d1?(await authority.binding.prepare(sql).bind(...params).all()).results||[]:(await postgresDatabase.query(sql,params)).rows||[];
+    return {candidates:rows.map(r=>({rowId:String(r.row_id),workspaceId:String(r.workspace_id),groupId:String(r.runtime_group_id),
+      legId:String(r.runtime_leg_id),tradeAccountId:String(r.trade_account_id),brokerPositionId:String(r.broker_position_id),
+      symbol:String(r.canonical_symbol),side:String(r.side),openedAt:new Date(r.group_created_at||r.created_at).getTime()})),
+      nextCursor:rows.length?String(rows[rows.length-1].row_id):null};
+  }
+
   /**
    * Persist broker observation evidence without rewriting the full position
    * group. The runtime calls this only after TradeStateStore has validated the
@@ -629,5 +651,5 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     return {eligible:result?.eligible===true||result?.eligible===1};
   }
 
-  return { saveGroup, loadGroup, loadGroupForRepair, checkOnlineBrokerClosureEligibility, loadActive, listPendingOrderLifecycles, hasSourceEventGroup, listBrokerTpProtectionCandidates, recordBrokerObservation, checkBrokerActivityRepairEligibility, listHistoricalClosureCandidates };
+  return { saveGroup, loadGroup, loadGroupForRepair, checkOnlineBrokerClosureEligibility, loadActive, listPendingOrderLifecycles, hasSourceEventGroup, listBrokerTpProtectionCandidates, recordBrokerObservation, checkBrokerActivityRepairEligibility, listHistoricalClosureCandidates, listHistoricalRepairManifestPage };
 }
