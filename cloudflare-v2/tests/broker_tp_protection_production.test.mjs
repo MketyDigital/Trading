@@ -99,3 +99,35 @@ test('storage runtime loads broker TP candidates without constructing Supabase p
   assert.deepEqual(result, { status: 'ok', scanned: 0, confirmed: 0, applied: 0, skipped: 0, failed: 0 });
   assert.equal(persistenceFactoryCalls, 0);
 });
+
+test('opt-in production broker observation batching coalesces independent groups without extra DO fetches', async () => {
+  const calls = [];
+  const candidates = ['1', '2'].map(id => ({
+    workspaceId: 'workspace-1', groupId: 'group-' + id, tradeAccountId: 'account-1',
+    legId: 'leg-' + id, brokerPositionId: 'position-' + id, targetIndex: 1,
+    symbol: 'EURUSD', side: 'BUY', lots: 0.1, stopLoss: 1.1, takeProfit: 1.12,
+  }));
+  const runtime = createProductionBrokerTpProtectionRuntime({
+    persistenceFactory: async () => { throw new Error('unexpected legacy persistence'); },
+    executionDepsFactory: () => ({
+      accountLoader: async () => ({ id: 'account-1', workspace_id: 'workspace-1', account_id: '123', platform: 'mt5', environment: 'demo', is_active: true, execution_enabled: true }),
+      readBrokerPositionCloseStatus: async ({ brokerPositionId }) => ({ accountId: '123', positionId: brokerPositionId, environment: 'demo', isLive: false, isOpen: true, deals: [] }),
+      readBrokerPositionStatus: async ({ brokerPositionId }) => ({ accountId: '123', positionId: brokerPositionId, environment: 'demo', isLive: false, isOpen: true, symbol: 'EURUSD', side: 'BUY', stopLoss: 1.1, takeProfit: 1.12 }),
+    }),
+    clock: () => 1770000010000,
+  });
+  const env = {
+    BROKER_OBSERVATION_BATCH_ENABLED: 'true', TRADE_STATE_INTERNAL_TOKEN: 'test-only',
+    TRADE_STATE_NAMESPACE: { idFromName: x => x, get: () => ({ async fetch(url, options) {
+      calls.push({ url, body: JSON.parse(options.body), headers: options.headers });
+      return Response.json({ results: [{ outcome: 'APPLIED' }, { outcome: 'APPLIED' }] });
+    } }) },
+  };
+  const result = await runtime(env, { persistenceRuntime: { tradeState: { listBrokerTpProtectionCandidates: async () => candidates } } });
+  assert.equal(result.scanned, 2);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /broker-observations\/batch$/);
+  assert.equal(calls[0].headers['x-mkety-workspace-id'], 'workspace-1');
+  assert.deepEqual(calls[0].body.items.map(x => x.groupId).sort(), ['group-1', 'group-2']);
+  assert.ok(calls[0].body.items.every(x => x.observation.status === 'NO_CHANGE'));
+});
