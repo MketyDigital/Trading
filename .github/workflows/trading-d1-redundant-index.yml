@@ -1,0 +1,54 @@
+name: Trading D1 Redundant Index Cleanup
+on:
+  pull_request:
+    paths:
+      - .github/workflows/trading-d1-redundant-index.yml
+      - .github/scripts/trading_d1_redundant_index.mjs
+      - .github/scripts/trading_d1_redundant_index.test.mjs
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/trading-d1-redundant-index.yml
+      - .github/scripts/trading_d1_redundant_index.mjs
+permissions:
+  contents: read
+concurrency:
+  group: trading-d1-redundant-index
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test .github/scripts/trading_d1_redundant_index.test.mjs
+  cleanup:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 5
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify and remove only the duplicate index
+        run: node .github/scripts/trading_d1_redundant_index.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trading-d1-index-cleanup-${{ github.run_id }}
+          path: trading-d1-index-cleanup.json
+          if-no-files-found: ignore
+          retention-days: 90
