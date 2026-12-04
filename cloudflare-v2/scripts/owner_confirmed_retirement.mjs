@@ -87,6 +87,35 @@ async function main(){
  JOIN trade_accounts a ON a.id=g.trade_account_id AND a.workspace_id=g.workspace_id
  WHERE l.status IN ('OPEN','PENDING') OR substr(COALESCE(l.failure_code,''),1,14)='OWNER_RETIRED:' ORDER BY l.id LIMIT 5001`);
  const apply=env.OWNER_RETIREMENT_APPLY==='true';
+ const frozen=buildPlan(rows,plan);
+ // Only inspect residual candidate groups. No IDs or payloads leave CI.
+ // The final continuation is bounded to the last two owner-confirmed
+ // records; if scope grows, do not mutate the enlarged set.
+ if(env.OWNER_RETIREMENT_FINAL_TWO==='true' && frozen.counts.candidates>2)throw Error('FINAL_SCOPE_EXCEEDED');
+ const classifications={};
+ if(env.OWNER_RETIREMENT_FINAL_TWO==='true'){
+   for(const b of frozen.batches){
+     const quote=v=>"'"+String(v).replaceAll("'","''")+"'";
+     const details=await select(`SELECT status,COALESCE(failure_class,'') AS failure_class,
+       CASE WHEN lease_expires_at IS NULL THEN 'NO_LEASE' ELSE 'LEASE_PRESENT' END AS lease,
+       CASE WHEN next_attempt_at IS NULL THEN 'NO_RETRY_TIME' ELSE 'RETRY_TIME_PRESENT' END AS retry_time,
+       CASE WHEN julianday(updated_at)<=julianday(${quote(new Date(frozen.snapshotAt).toISOString())}) THEN 'PRE_SNAPSHOT' ELSE 'POST_OR_UNKNOWN_SNAPSHOT' END AS timing,
+       CASE WHEN json_extract(request_payload,'$.groupId')=${quote(b.groupId)} THEN 'EXACT_GROUP' ELSE 'UNKNOWN_GROUP' END AS identity,COUNT(*) AS n
+       FROM destination_deliveries WHERE workspace_id=${quote(b.workspaceId)}
+         AND destination_type IN ('mt5','ctrader','trade_account')
+         AND (destination_ref IS NULL OR destination_ref IN (${quote(b.tradeAccountId)},${quote('trade-account:'+b.tradeAccountId)}))
+         AND (status IN ('PENDING','RETRYABLE','UNCERTAIN','RUNNING','PROCESSING','IN_FLIGHT') OR failure_class='STATE_BINDING_PENDING')
+         AND (json_extract(request_payload,'$.groupId')=${quote(b.groupId)} OR COALESCE(json_extract(request_payload,'$.groupId'),'')='')
+       GROUP BY status,failure_class,lease,retry_time,timing,identity`);
+     for(const d of details){
+       const key=[['PENDING','RETRYABLE','UNCERTAIN','RUNNING','PROCESSING','IN_FLIGHT','SUCCEEDED'].includes(d.status)?d.status:'OTHER',
+         ['','TERMINAL','RETRYABLE','UNCERTAIN','STATE_BINDING_PENDING'].includes(d.failure_class)?d.failure_class||'NONE':'OTHER',d.lease,d.retry_time,d.timing,d.identity].join(':');
+       classifications[key]=(classifications[key]||0)+Number(d.n);
+     }
+   }
+   reportFinal({stage:'final-delivery-classifications',classifications});
+ }
+ function reportFinal(x){console.log(JSON.stringify(x));}
  await runRetirement({rows,plan,apply,report:x=>console.log(JSON.stringify(x)),request:async body=>{
    const response=await fetch('https://trade.mkety.com/api/v1/mkety-admin/trade-repair/owner-retirement',{
      method:'POST',redirect:'error',headers:{'content-type':'application/json','X-Mkety-Admin-Secret':env.MKETY_HISTORY_ADMIN_SECRET},
@@ -104,6 +133,7 @@ async function main(){
    const protectedCount=plan.protectedTickets.filter(t=>remaining.some(r=>txt(r.accountId)===txt(plan.accountId)&&txt(r.serverName).toLowerCase()===txt(plan.serverName).toLowerCase()&&fields.some(f=>txt(r[f])===txt(t)))).length;
    console.log(JSON.stringify({stage:'post-check',protectedTicketsPresent:protectedCount,remainingActiveRecords:remaining.length}));
    if(protectedCount!==6)throw Error('PROTECTED_POSTCHECK_CHANGED');
+   if(env.OWNER_RETIREMENT_FINAL_TWO==='true' && remaining.length!==6)throw Error('FINAL_ACTIVE_COUNT_NOT_SIX');
  }
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)main().catch(error=>{console.error('Owner retirement stopped:',/^[A-Z0-9_]+$/.test(error?.message||'')?error.message:'UNEXPECTED_FAILURE');process.exitCode=1;});

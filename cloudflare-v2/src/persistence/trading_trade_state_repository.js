@@ -228,6 +228,14 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
       const snapshotIso=slot(new Date(typeof ownerRetirement==='object'?ownerRetirement.snapshotAt:0).toISOString());
       const timeExpr=column=>d1?`julianday(${column})`:column;
       const timeParam=p=>d1?`julianday(${p})`:`${p}::timestamptz`;
+      // A historical PENDING reservation without a lease or next attempt
+      // cannot be claimed by the retry scanner. UNCERTAIN is also not
+      // runnable. Preserve those delivery records and their evidence, but
+      // do not let an exact, owner-confirmed old leg remain active forever.
+      // All executable/retryable/binding-pending and fresh activity stays
+      // guarded. This exception is limited to explicit owner retirement.
+      const abandonedGroup=slot(String(group.id));
+      const abandonedBefore=slot(new Date(typeof ownerRetirement==='object'?ownerRetirement.snapshotAt:0).toISOString());
       return {values,sql:`NOT EXISTS(SELECT 1 FROM ${schema}destination_deliveries
         WHERE workspace_id=${workspace} AND destination_type IN ('mt5','ctrader','trade_account')
         AND (destination_ref IS NULL OR destination_ref IN (${account},${ref}))
@@ -236,7 +244,12 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
           ((lease_expires_at IS NOT NULL AND ${timeExpr('lease_expires_at')}>=${timeParam(nowIso)})
             OR status='RETRYABLE' OR (status='PENDING' AND lease_expires_at IS NOT NULL)
             OR status IN ('RUNNING','PROCESSING','IN_FLIGHT','UNCERTAIN') OR failure_class='STATE_BINDING_PENDING'
-            OR ${timeExpr('updated_at')}>${timeParam(snapshotIso)}))))`};
+            OR ${timeExpr('updated_at')}>${timeParam(snapshotIso)})))
+        AND NOT (COALESCE(${groupExpr},'')=${abandonedGroup}
+          AND status IN ('PENDING','UNCERTAIN') AND lease_expires_at IS NULL AND next_attempt_at IS NULL
+          AND COALESCE(failure_class,'') IN ('','UNCERTAIN')
+          AND ${timeExpr('updated_at')} IS NOT NULL
+          AND ${timeExpr('updated_at')}<=${timeParam(abandonedBefore)}))`};
     })():null;
     const event = {
       authorityEpoch: authority.authorityEpoch,
