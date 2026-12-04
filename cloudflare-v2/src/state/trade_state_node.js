@@ -33,8 +33,8 @@ async function withTradingPersistence(env, method, ...args) {
 
 function lazyPersistence(promise, env = {}) {
   return {
-    async saveGroup(group) {
-      if (storageRuntimeEnabled(env)) return withTradingPersistence(env, 'saveGroup', group);
+    async saveGroup(group, options) {
+      if (storageRuntimeEnabled(env)) return withTradingPersistence(env, 'saveGroup', group, options);
       const persistence = await promise;
       return persistence ? persistence.saveGroup(group) : group;
     },
@@ -42,6 +42,10 @@ function lazyPersistence(promise, env = {}) {
       if (storageRuntimeEnabled(env)) return withTradingPersistence(env, 'loadGroup', workspaceId, groupId);
       const persistence = await promise;
       return persistence ? persistence.loadGroup(workspaceId, groupId) : null;
+    },
+    async loadGroupForRepair(workspaceId, groupId) {
+      if (storageRuntimeEnabled(env)) return withTradingPersistence(env, 'loadGroupForRepair', workspaceId, groupId);
+      return null;
     },
     async loadActive(workspaceId) {
       if (storageRuntimeEnabled(env)) return withTradingPersistence(env, 'loadActive', workspaceId);
@@ -64,11 +68,14 @@ export class TradeStateNode {
     this.env = env;
     const persistencePromise = Promise.resolve(null);
     this.persistence = lazyPersistence(persistencePromise, env);
-    this.store = new TradeStateStore(state.storage, { persistence: this.persistence });
+    this.activeIndexEnabled = env.TRADE_STATE_ACTIVE_INDEX_ENABLED === 'true';
+    this.store = new TradeStateStore(state.storage, { persistence: this.persistence, activeIndexEnabled: this.activeIndexEnabled });
     this.coordinator = new TradeStateCoordinator(this.store, {
       correlationWindowMs: Number(env.TRADE_CORRELATION_WINDOW_MS || 120000),
     });
     this.workspaceStores = new Map();
+    this.reconciliationTail = Promise.resolve();
+    this.onlineStateTail = Promise.resolve();
   }
 
   authorized(request) {
@@ -81,7 +88,7 @@ export class TradeStateNode {
     const id = String(workspaceId || '').trim();
     if (!id) return { store: this.store, coordinator: this.coordinator };
     if (!this.workspaceStores.has(id)) {
-      const store = new TradeStateStore(this.state.storage, { persistence: this.persistence, workspaceId: id });
+      const store = new TradeStateStore(this.state.storage, { persistence: this.persistence, workspaceId: id, activeIndexEnabled: this.activeIndexEnabled });
       this.workspaceStores.set(id, {
         store,
         coordinator: new TradeStateCoordinator(store, {
@@ -94,6 +101,17 @@ export class TradeStateNode {
 
   async fetch(request) {
     if (!this.authorized(request)) return json({ error: 'unauthorized' }, 401);
+    if (this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED !== 'true' || this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY !== 'true') return this.handleStateRequest(request);
+    // Online repair shares the existing workspace DO with its normal writers.
+    // Serialize only the local state RPCs, never broker or Telegram network
+    // requests. Different workspace objects remain independent.
+    const run = () => this.handleStateRequest(request);
+    const pending = this.onlineStateTail.then(run,run);
+    this.onlineStateTail = pending.catch(()=>{});
+    return pending;
+  }
+
+  async handleStateRequest(request) {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method.toUpperCase();
@@ -124,6 +142,47 @@ export class TradeStateNode {
     }
 
     const { store } = this.runtimeForWorkspace(headerWorkspaceId);
+    const activityRepairMatch = path.match(/^\/groups\/([^/]+)\/legs\/([^/]+)\/reconcile-broker-activity$/);
+    if (method === 'POST' && activityRepairMatch) {
+      if (!headerWorkspaceId) return json({ error: 'workspace header required' }, 400);
+      const online = this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED === 'true';
+      const maintenance = this.env.BROKER_ACTIVITY_RECONCILIATION_MODE === 'maintenance'
+        && this.env.BROKER_ACTIVITY_RECONCILIATION_DRAINED === 'true'
+        && this.env.BROKER_ACTIVITY_RECONCILIATION_APPLY === 'true';
+      if (!storageRuntimeEnabled(this.env) || (!online && !maintenance)) return json({ error: 'broker reconciliation disabled' }, 403);
+      if (online && this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY !== 'true') return json({ error: 'online reconciliation apply disabled' },403);
+      const payload = await body(request);
+      if (!payload?.tradeAccountId || !payload?.brokerPositionId || !payload?.snapshot) return json({ error: 'closure evidence required' }, 400);
+      const groupId = decodeURIComponent(activityRepairMatch[1]);
+      const legId = decodeURIComponent(activityRepairMatch[2]);
+      const repair = async () => {
+        const now = Date.now();
+        if (typeof payload.observedAt !== 'number' || !Number.isFinite(payload.observedAt)
+          || payload.observedAt < now - 120_000 || payload.observedAt > now + 5_000
+          || !Array.isArray(payload.snapshot.deals)
+          || payload.snapshot.deals.some(deal => !['OUT', 'OUT_BY', '1', '3'].includes(String(deal?.entry).toUpperCase()))) {
+          return json({ outcome: 'BLOCKED', reason: 'FRESH_MT5_EXIT_EVIDENCE_REQUIRED' });
+        }
+        // Online apply rechecks eligibility atomically with its versioned
+        // database write, so a separate preliminary query is unnecessary.
+        // This also lets an exact already-reconciled replay return UNCHANGED.
+        if (!online) {
+          const eligibility = await withTradingPersistence(this.env, 'checkBrokerActivityRepairEligibility',
+            headerWorkspaceId, groupId, legId, payload.tradeAccountId, payload.brokerPositionId, payload.snapshot);
+          if (!eligibility?.eligible) return json({ outcome: 'BLOCKED', reason: eligibility?.reason || 'REPAIR_ELIGIBILITY_UNAVAILABLE' });
+        }
+        const result = await store.reconcileConfirmedBrokerClosure(groupId, legId, {
+          tradeAccountId: payload.tradeAccountId, brokerPositionId: payload.brokerPositionId,
+          observedAt: payload.observedAt, snapshot: payload.snapshot, allowPartial: !online, useAuthoritativeState: true, online,
+        });
+        return json({ outcome: result.outcome });
+      };
+      // Serialize overlapping maintenance scans for this workspace object.
+      const pending = this.reconciliationTail.then(repair, repair);
+      this.reconciliationTail = pending.catch(() => {});
+      return pending;
+    }
+
     const pendingSnapshotMatch = path.match(/^\/groups\/([^/]+)\/legs\/([^/]+)\/pending-order-snapshot$/);
     if (method === 'POST' && pendingSnapshotMatch) {
       if (!headerWorkspaceId) return json({ error: 'workspace header required' }, 400);
@@ -137,6 +196,38 @@ export class TradeStateNode {
         payload,
       );
       return json(result);
+    }
+
+    // Bounded internal batch. Each item uses the same monotonic observation
+    // transition as the single route; an invalid item cannot poison siblings.
+    if (method === 'POST' && path === '/broker-observations/batch') {
+      if (!headerWorkspaceId) return json({ error: 'workspace header required' }, 400);
+      const payload = await body(request);
+      if (!Array.isArray(payload?.items) || !payload.items.length || payload.items.length > 50) {
+        return json({ error: '1 to 50 observations required' }, 400);
+      }
+      const results = [];
+      for (const item of payload.items) {
+        try {
+          const { groupId, legId, tradeAccountId, brokerPositionId, observation } = item || {};
+          if (![groupId, legId, tradeAccountId, brokerPositionId].every(v => typeof v === 'string' && v.trim())
+            || !observation || typeof observation !== 'object' || Array.isArray(observation)) {
+            results.push({ outcome: 'MISMATCH' }); continue;
+          }
+          const group = await store.getGroup(groupId);
+          const leg = group?.legs?.find(v => String(v.legId) === legId);
+          if (!group || String(group.workspaceId) !== headerWorkspaceId
+            || String(group.tradeAccountId) !== tradeAccountId
+            || !leg || String(leg.brokerPositionId) !== brokerPositionId) {
+            results.push({ outcome: 'MISMATCH' }); continue;
+          }
+          const result = await store.recordBrokerObservation(groupId, legId, observation);
+          results.push({ outcome: result.outcome });
+        } catch {
+          results.push({ outcome: 'FAILED' });
+        }
+      }
+      return json({ results });
     }
 
     const brokerObservationMatch = path.match(/^\/groups\/([^/]+)\/legs\/([^/]+)\/broker-observation$/);

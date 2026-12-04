@@ -4,7 +4,9 @@ import { TradeStateStore, TradeStateCoordinator } from '../src/state/trade_state
 
 class MemoryStorage {
   constructor() { this.map = new Map(); }
-  async get(key) { return this.map.get(key); }
+  // Durable Object storage returns structured-cloned values, not references
+  // into its persisted map. Mirror that contract in the test double.
+  async get(key) { return structuredClone(this.map.get(key)); }
   async put(key, value) { this.map.set(key, structuredClone(value)); }
   async delete(key) { return this.map.delete(key); }
   async list({ prefix = '' } = {}) { return new Map([...this.map].filter(([key]) => key.startsWith(prefix))); }
@@ -242,4 +244,182 @@ test('replayed management event already audited on the group emits no second man
     status: 'MANAGEMENT', management: { type: 'CLOSE_PARTIAL', fraction: 0.5 },
   }, now);
   assert.deepEqual(result, { status: 'NO_ACTION', reason: 'DUPLICATE_SOURCE_EVENT' });
+});
+
+test('identical group replay avoids a second local write but restores missing local state', async () => {
+  const storage = new MemoryStorage();
+  const persistence = new MemoryPersistence();
+  let writes = 0;
+  const put = storage.put.bind(storage);
+  storage.put = async (...args) => { writes++; return put(...args); };
+  const store = new TradeStateStore(storage, { persistence, workspaceId: 'ws1' });
+  await store.putGroup(fastGroup());
+  await store.putGroup(fastGroup());
+  assert.equal(writes, 1);
+  assert.equal(persistence.saved.length, 1);
+  await storage.delete('group:g1');
+  await store.putGroup(fastGroup());
+  assert.equal(writes, 2);
+  assert.deepEqual(await storage.get('group:g1'), fastGroup());
+});
+
+test('hydration does not rewrite identical groups but repairs changed local copies', async () => {
+  const storage = new MemoryStorage();
+  const persistence = new MemoryPersistence([fastGroup()]);
+  await storage.put('group:g1', fastGroup());
+  let writes = 0;
+  const put = storage.put.bind(storage);
+  storage.put = async (...args) => { writes++; return put(...args); };
+  await new TradeStateStore(storage, { persistence, workspaceId: 'ws1' }).listActive();
+  assert.equal(writes, 0);
+  await put('group:g1', { ...fastGroup(), updatedAt: 1 });
+  await new TradeStateStore(storage, { persistence, workspaceId: 'ws1' }).listActive();
+  assert.equal(writes, 1);
+  assert.deepEqual(await storage.get('group:g1'), fastGroup());
+});
+
+test('broker-confirmed full closure reconciles only the exact local leg, without broker dispatch', async () => {
+  const persistence = new MemoryPersistence();
+  const storage = new MemoryStorage();
+  const store = new TradeStateStore(storage, { persistence, workspaceId: 'ws1' });
+  const group = { ...fastGroup(), tradeAccountId: 'account-1', legs: [
+    { ...fastGroup().legs[0], lots: 0.03, executedLots: 0.03 },
+    { legId: 'leg-2', status: 'OPEN', brokerPositionId: 'p2', lots: 0.02 },
+    { legId: 'leg-3', status: 'PENDING', brokerOrderId: 'o3', lots: 0.01 },
+  ] };
+  await store.putGroup(group);
+  const proof = { tradeAccountId: 'account-1', brokerPositionId: 'p1', observedAt: now + 100,
+    snapshot: { positionId: 'p1', isOpen: false, initialLots: 0.03, closedLots: 0.03,
+      deals: [{ dealId: 'exit-1', positionId: 'p1', lots: 0.03, reason: 'SL' }] } };
+  const result = await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', proof);
+  assert.equal(result.outcome, 'APPLIED');
+  assert.equal(result.group.status, 'OPEN');
+  assert.equal(result.group.legs[0].status, 'CLOSED');
+  assert.equal(result.group.legs[0].lots, 0);
+  assert.equal(result.group.legs[0].executedLots, 0.03);
+  assert.deepEqual(result.group.legs[0].brokerDealIds, ['exit-1']);
+  assert.deepEqual(result.group.legs.slice(1), group.legs.slice(1));
+  const writes = persistence.saved.length;
+  assert.equal((await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', proof)).outcome, 'UNCHANGED');
+  assert.equal(persistence.saved.length, writes);
+  const restored = new TradeStateStore(new MemoryStorage(), { persistence, workspaceId: 'ws1' });
+  assert.equal((await restored.getGroup('g1')).legs[0].status, 'CLOSED');
+});
+
+test('state-only closure rejects uncertain, partial, stale and mismatched evidence', async () => {
+  const store = new TradeStateStore(new MemoryStorage(), { workspaceId: 'ws1' });
+  await store.putGroup({ ...fastGroup(), tradeAccountId: 'account-1',
+    legs: [{ ...fastGroup().legs[0], lastBrokerObservedAt: now }] });
+  const snapshot = { positionId: 'p1', isOpen: false, initialLots: 0.03, closedLots: 0.03,
+    deals: [{ dealId: 'exit-1', positionId: 'p1', lots: 0.03, reason: 'SL' }] };
+  const proof = { tradeAccountId: 'account-1', brokerPositionId: 'p1', observedAt: now + 100, snapshot };
+  for (const input of [
+    { ...proof, tradeAccountId: 'other' },
+    { ...proof, brokerPositionId: 'other' },
+    { ...proof, observedAt: now - 1 },
+    { ...proof, snapshot: { ...snapshot, isOpen: true } },
+    { ...proof, snapshot: { ...snapshot, closedLots: 0.01 } },
+    { ...proof, snapshot: { ...snapshot, deals: [{ ...snapshot.deals[0], lots: 0.01 }] } },
+    { ...proof, snapshot: { ...snapshot, deals: [{ ...snapshot.deals[0], positionId: 'other' }] } },
+  ]) {
+    assert.notEqual((await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', input)).outcome, 'APPLIED');
+  }
+  assert.equal((await store.getGroup('g1')).legs[0].status, 'OPEN');
+  assert.equal((await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', proof)).group.status, 'CLOSED');
+});
+
+test('maintenance partial close uses absolute remaining lots and never repeatedly subtracts history', async () => {
+  const persistence = new MemoryPersistence();
+  const store = new TradeStateStore(new MemoryStorage(), { persistence, workspaceId: 'ws1' });
+  await store.putGroup({ ...fastGroup(), tradeAccountId: 'account-1',
+    legs: [{ ...fastGroup().legs[0], lots: 0.03, executedLots: 0.03 }] });
+  const proof = { tradeAccountId: 'account-1', brokerPositionId: 'p1', observedAt: now + 100,
+    allowPartial: true, useAuthoritativeState: true,
+    snapshot: { positionId: 'p1', isOpen: true, initialLots: 0.03, closedLots: 0.01,
+      deals: [{ dealId: 'exit-1', positionId: 'p1', lots: 0.01 }] } };
+  const first = await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', proof);
+  assert.equal(first.outcome, 'APPLIED');
+  assert.equal(first.group.legs[0].lots, 0.02);
+  assert.equal(first.group.legs[0].status, 'OPEN');
+  const writes = persistence.saved.length;
+  const replay = await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', { ...proof, observedAt: now + 200 });
+  assert.equal(replay.outcome, 'UNCHANGED');
+  assert.equal(persistence.saved.length, writes);
+  const next = await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', { ...proof, observedAt: now + 300,
+    snapshot: { ...proof.snapshot, closedLots: 0.02, deals: [...proof.snapshot.deals, { dealId: 'exit-2', positionId: 'p1', lots: 0.01 }] } });
+  assert.equal(next.group.legs[0].lots, 0.01);
+  assert.equal(next.group.legs[0].executedLots, 0.03);
+  assert.equal((await store.reconcileConfirmedBrokerClosure('g1', 'leg-1', { ...proof, observedAt: now + 400 })).outcome, 'UNRESOLVED');
+});
+
+test('active group index skips historical scans, shares writes across stores and recovers after restart', async () => {
+  const storage = new MemoryStorage();
+  let lists = 0;
+  const list = storage.list.bind(storage);
+  storage.list = async (...args) => { lists++; return list(...args); };
+  const get = storage.get.bind(storage);
+  storage.get = async key => Array.isArray(key)
+    ? new Map(await Promise.all(key.map(async k => [k, await get(k)]))) : get(key);
+  const store = new TradeStateStore(storage, { workspaceId: 'ws1', activeIndexEnabled: true });
+  const writer = new TradeStateStore(storage, { workspaceId: 'ws1' });
+  await store.putGroup(fastGroup());
+  await store.putGroup({ ...fastGroup(), id: 'closed', status: 'CLOSED' });
+  assert.deepEqual((await store.listActive()).map(g => g.id), ['g1']);
+  assert.deepEqual((await store.listActive()).map(g => g.id), ['g1']);
+  assert.equal(lists, 1);
+  await writer.putGroup({ ...fastGroup(), id: 'new' });
+  await writer.setGroupStatus('g1', 'CLOSED', now + 10);
+  assert.deepEqual((await store.listActive()).map(g => g.id), ['new']);
+  assert.equal(lists, 1);
+  const nextStorage = new MemoryStorage();
+  nextStorage.map = new Map(storage.map);
+  const restarted = new TradeStateStore(nextStorage, { workspaceId: 'ws1', activeIndexEnabled: true });
+  assert.deepEqual((await restarted.listActive()).map(g => g.id), ['new']);
+  // A missing indexed key triggers full recovery scan, not a stale result.
+  await storage.delete('group:new');
+  assert.deepEqual(await store.listActive(), []);
+  assert.equal(lists, 2);
+});
+
+test('a broker-confirmed reconciled terminal leg cannot be reopened by a late binding or stale whole-group save', async () => {
+  const storage = new MemoryStorage();
+  const persistence = new MemoryPersistence();
+  const store = new TradeStateStore(storage, { persistence, workspaceId: 'ws1' });
+  const original = { ...fastGroup(), tradeAccountId:'account-1', legs:[
+    { ...fastGroup().legs[0], executedLots:0.03 },
+    { legId:'leg-2', targetIndex:2, status:'OPEN', brokerPositionId:'p2', lots:0.02 }
+  ] };
+  await store.putGroup(original);
+  const proof = { tradeAccountId:'account-1', brokerPositionId:'p1', observedAt:now+100,
+    snapshot:{ positionId:'p1', isOpen:false, initialLots:0.03, closedLots:0.03,
+      deals:[{ dealId:'exit-1', positionId:'p1', lots:0.03, reason:'SL' }] } };
+  assert.equal((await store.reconcileConfirmedBrokerClosure('g1','leg-1',proof)).outcome,'APPLIED');
+  const writes=persistence.saved.length;
+  const late = await store.bindLegExecution('g1','leg-1',{actionType:'MODIFY_POSITION',stopLoss:123},now+200);
+  assert.equal(late.legs[0].status,'CLOSED');
+  assert.equal(persistence.saved.length,writes);
+  assert.equal((await store.recordBrokerObservation('g1','leg-1',{observedAt:now+300,status:'UNRESOLVED'})).outcome,'UNCHANGED');
+  assert.equal(persistence.saved.length,writes);
+  await assert.rejects(store.putGroup({...original,updatedAt:now+400}),/RECONCILED_TERMINAL_LEG_CONFLICT/);
+  assert.equal(persistence.saved.length,writes);
+  const sibling=await store.bindLegExecution('g1','leg-2',{actionType:'MODIFY_POSITION',stopLoss:123},now+500);
+  assert.equal(sibling.legs[0].status,'CLOSED');
+  assert.equal(sibling.legs[1].status,'OPEN');
+  assert.equal(sibling.legs[1].stopLoss,123);
+  assert.deepEqual(sibling.legs[0].brokerDealIds,['exit-1']);
+  assert.equal(sibling.status,'OPEN');
+  const restarted=new TradeStateStore(new MemoryStorage(),{persistence,workspaceId:'ws1'});
+  assert.equal((await restarted.getGroup('g1')).legs[0].status,'CLOSED');
+  await assert.rejects(restarted.putGroup(original),/RECONCILED_TERMINAL_LEG_CONFLICT/);
+});
+
+test('terminal persistence conflict reloads authoritative closure rather than retaining stale DO state',async()=>{
+  const original={...fastGroup(),tradeAccountId:'a1'};
+  const repaired={...original,status:'CLOSED',updatedAt:now+100,legs:[{...original.legs[0],status:'CLOSED',lots:0,closedAt:now+100,lastBrokerObservedAt:now+100,lastBrokerStatus:'CLOSURE_RECONCILED',lastBrokerSourceVersion:'FULL_BROKER_CLOSE_EVIDENCE',brokerDealIds:['exit']}]};
+  const persistence=new MemoryPersistence([repaired]),storage=new MemoryStorage();
+  await storage.put('group:g1',original);
+  persistence.saveGroup=async()=>{throw Error('RECONCILED_TERMINAL_LEG_CONFLICT');};
+  const store=new TradeStateStore(storage,{persistence,workspaceId:'ws1'});
+  await assert.rejects(store.putGroup({...original,updatedAt:now+200}),/RECONCILED_TERMINAL_LEG_CONFLICT/);
+  assert.deepEqual(await store.getGroup('g1'),repaired);
 });

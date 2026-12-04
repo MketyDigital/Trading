@@ -139,6 +139,38 @@ jobs:
           PYTHONPATH=containers/mtproto-listener python -m unittest containers/mtproto-listener/test_listener.py -v
           PYTHONPATH=external/mtproto-adapter python -m unittest discover -s external/mtproto-adapter -p 'test_*.py' -v
 
+  postgres-isolated-parity:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: trading_ci
+          POSTGRES_PASSWORD: trading_ci_only
+          POSTGRES_DB: trading_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U trading_ci -d trading_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: cloudflare-v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+      - name: Verify storage parity against disposable PostgreSQL
+        env:
+          TRADING_TEST_POSTGRES_URL: postgresql://trading_ci:trading_ci_only@127.0.0.1:5432/trading_ci
+        run: node --test tests/postgres_isolated_trade_state.test.mjs
+
   cloudflare-storage-inventory:
     needs: test
     if: >-

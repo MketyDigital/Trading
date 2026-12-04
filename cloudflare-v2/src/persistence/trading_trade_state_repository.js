@@ -5,6 +5,7 @@ import { appendPostgresReplicationEventInTransaction } from './postgres_replicat
 
 const D1_JSON_COLUMNS = new Set(['entry', 'risk_plan', 'policy_snapshot', 'source_event_ids', 'broker_deal_ids']);
 const ACTIVE_STATUSES = ['OPEN', 'PLANNED', 'PENDING'];
+const PG_JSON_COLUMNS = new Set(['entry','risk_plan','policy_snapshot','broker_deal_ids']);
 const ACTIVE_LEG_COLUMNS = [
   'id', 'workspace_id', 'position_group_id', 'runtime_leg_id', 'target_index', 'logical_target_index', 'lots',
   'requested_lots', 'executed_lots', 'remaining_lots', 'stop_loss', 'take_profit', 'status', 'broker_position_id',
@@ -13,6 +14,16 @@ const ACTIVE_LEG_COLUMNS = [
   'originating_order_id', 'last_broker_observed_at', 'last_broker_source_version', 'last_broker_status',
   'last_broker_snapshot_fingerprint', 'opened_at', 'closed_at', 'created_at', 'updated_at',
 ];
+
+const REPAIR_GROUP_COLUMNS = ['id','workspace_id','trade_account_id','source_event_id','correlation_key','canonical_symbol','side','order_type','entry','stop_loss','status','risk_plan','policy_snapshot','created_at','updated_at','source_instance_id','source_event_ids','thread_id','incomplete','position_mode','runtime_group_id'];
+const jsonColumns = (columns, alias) => columns.map(c=>`'${c}',${alias}.${c}`).join(',');
+const d1RepairVersionSql = `json_object('group',json_object(${jsonColumns(REPAIR_GROUP_COLUMNS,'g')}),'legs',json(COALESCE((SELECT json_group_array(json(row_json)) FROM (SELECT json_object(${jsonColumns(ACTIVE_LEG_COLUMNS,'l')}) AS row_json FROM position_legs l WHERE l.position_group_id=g.id ORDER BY l.id)), '[]')))`;
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])]));
+  return value;
+}
+function pgRepairVersion(groupRow, legs) { return JSON.stringify(canonical({group:groupRow,legs})); }
 
 function encodeD1Row(row) {
   return Object.fromEntries(Object.entries(row).map(([key, value]) => {
@@ -37,34 +48,118 @@ function placeholders(count, offset = 1) {
   return Array.from({ length: count }, (_, index) => `$${index + offset}`);
 }
 
-function d1UpsertStatement(binding, table, row, { id, conflict, guardValues }) {
+function d1UpsertStatement(binding, table, row, { id, conflict, guardValues, terminalGuard }) {
   const encoded = encodeD1Row(row);
   const columns = Object.keys(encoded);
   const values = columns.map(key => encoded[key]);
   const allColumns = ['id', ...columns];
   const updates = columns.filter(column => !conflict.includes(column)).map(column => `${column} = excluded.${column}`);
   const guard = `EXISTS (SELECT 1 FROM trading_storage_control WHERE singleton_id = 1 AND active_authority = 'd1' AND authority_epoch = ? AND writes_fenced = 0)`;
-  const sql = `INSERT INTO ${table} (${allColumns.join(', ')}) SELECT ?, ${columns.map(() => '?').join(', ')} WHERE ${guard} ON CONFLICT(${conflict.join(', ')}) DO UPDATE SET ${updates.join(', ')}`;
-  return binding.prepare(sql).bind(id, ...values, ...guardValues);
+  const sql = `INSERT INTO ${table} (${allColumns.join(', ')}) SELECT ?, ${columns.map(() => '?').join(', ')} WHERE ${guard} AND (${terminalGuard.sql}) ON CONFLICT(${conflict.join(', ')}) DO UPDATE SET ${updates.join(', ')}`;
+  return binding.prepare(sql).bind(id, ...values, ...guardValues, ...terminalGuard.values);
 }
 
-function d1LegUpsertStatement(binding, row, id, group, epoch) {
+function d1LegUpsertStatement(binding, row, id, group, epoch, terminalGuard) {
   const encoded = encodeD1Row(row);
   const columns = Object.keys(encoded);
   const updates = columns.filter(column => !['workspace_id', 'runtime_leg_id'].includes(column)).map(column => `${column} = excluded.${column}`);
   const sql = `INSERT INTO position_legs (id, position_group_id, ${columns.join(', ')})
     SELECT ?, (SELECT id FROM position_groups WHERE workspace_id = ? AND runtime_group_id = ?), ${columns.map(() => '?').join(', ')}
     WHERE EXISTS (SELECT 1 FROM trading_storage_control WHERE singleton_id = 1 AND active_authority = 'd1' AND authority_epoch = ? AND writes_fenced = 0)
+      AND (${terminalGuard.sql})
     ON CONFLICT(position_group_id, runtime_leg_id) DO UPDATE SET ${updates.join(', ')}`;
-  return binding.prepare(sql).bind(id, group.workspace_id, group.runtime_group_id, ...columns.map(key => encoded[key]), epoch);
+  return binding.prepare(sql).bind(id, group.workspace_id, group.runtime_group_id, ...columns.map(key => encoded[key]), epoch, ...terminalGuard.values);
+}
+
+// Guard at the authoritative database too: a DO cache may be missing or
+// stale. The same predicate protects every D1 statement in its atomic batch.
+function d1TerminalGuard(rows) {
+  return {
+    sql: `NOT EXISTS (
+      SELECT 1 FROM position_legs l JOIN position_groups g ON g.id=l.position_group_id
+      WHERE g.workspace_id=? AND g.runtime_group_id=?
+        AND l.status='CLOSED' AND l.last_broker_status='CLOSURE_RECONCILED'
+        AND NOT EXISTS (
+          SELECT 1 FROM json_each(?) incoming
+          WHERE json_extract(incoming.value,'$.runtime_leg_id')=l.runtime_leg_id
+            AND json_extract(incoming.value,'$.status')='CLOSED'
+            AND json_extract(incoming.value,'$.last_broker_status')='CLOSURE_RECONCILED'
+            AND json_extract(incoming.value,'$.broker_position_id')=l.broker_position_id
+            AND CAST(json_extract(incoming.value,'$.lots') AS REAL)=0
+            AND CAST(json_extract(incoming.value,'$.remaining_lots') AS REAL)=0
+            AND json_extract(incoming.value,'$.last_broker_observed_at') IS l.last_broker_observed_at
+            AND json_extract(incoming.value,'$.closed_at') IS l.closed_at
+            AND json_extract(incoming.value,'$.last_broker_source_version') IS l.last_broker_source_version
+            AND json(json_extract(incoming.value,'$.broker_deal_ids'))=json(l.broker_deal_ids)
+        )
+    )`,
+    values: [rows.group.workspace_id, rows.group.runtime_group_id, JSON.stringify(rows.legs)],
+  };
+}
+
+async function assertPostgresTerminalGuard(query, groupId, legs) {
+  // The group upsert already acquired its row lock in this transaction.
+  // An error rolls back the group update before any sibling leg is changed.
+  const result = await query(`SELECT runtime_leg_id, broker_position_id, last_broker_observed_at,
+    closed_at,last_broker_source_version,broker_deal_ids
+    FROM trading_storage.position_legs WHERE position_group_id=$1 AND status='CLOSED'
+      AND last_broker_status='CLOSURE_RECONCILED' FOR UPDATE`, [groupId]);
+  const stamp = v => v == null ? null : new Date(v).getTime();
+  for (const old of result.rows || []) {
+    const leg = legs.find(item => String(item.runtime_leg_id) === String(old.runtime_leg_id));
+    if (!leg || leg.status !== 'CLOSED' || leg.last_broker_status !== 'CLOSURE_RECONCILED'
+      || String(leg.broker_position_id) !== String(old.broker_position_id)
+      || Number(leg.lots) !== 0 || Number(leg.remaining_lots) !== 0
+      || stamp(leg.last_broker_observed_at) !== stamp(old.last_broker_observed_at)
+      || stamp(leg.closed_at) !== stamp(old.closed_at)
+      || leg.last_broker_source_version !== old.last_broker_source_version
+      || JSON.stringify(leg.broker_deal_ids) !== JSON.stringify(old.broker_deal_ids)) {
+      throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
+    }
+  }
+}
+
+// Standalone full MT5 closure repair. This deliberately does not change
+// runtime execution switches or assume that a follower/TP obligation ended.
+function onlineClosureGuard(d1, workspaceId,groupId,legId,tradeAccountId,positionId,snapshot) {
+  const environment=String(snapshot?.environment || '').toLowerCase();
+  const initial=snapshot?.initialLots,closed=snapshot?.closedLots;
+  const fullVolume=typeof initial==='number' && Number.isFinite(initial) && initial>0 && typeof closed==='number' && Number.isFinite(closed) && Math.abs(initial-closed)<=1e-8;
+  const deals=snapshot?.deals;
+  const exactDeals=Array.isArray(deals) && deals.length>0 && deals.length<=100 && deals.every(deal=>String(deal?.positionId)===String(positionId) && String(deal?.dealId??'').trim() && typeof deal.lots==='number' && Number.isFinite(deal.lots) && deal.lots>0) && new Set(deals.map(deal=>String(deal.dealId).trim())).size===deals.length && Math.abs(deals.reduce((sum,deal)=>sum+deal.lots,0)-closed)<=1e-8;
+  const nonTpExit=Array.isArray(snapshot?.deals) && snapshot.deals.length>0 &&
+    snapshot.deals.every(deal=>['OUT','OUT_BY','1','3'].includes(String(deal?.entry).toUpperCase())
+      && ['SL','STOP_LOSS','4','CLIENT','MOBILE','WEB','EXPERT','MANUAL','0','1','2','3'].includes(String(deal?.reason).toUpperCase()));
+  if (!snapshot?.accountId || !snapshot?.serverName || !['demo','live'].includes(environment)
+    || snapshot.isLive !== (environment==='live') || snapshot.isOpen!==false || String(snapshot.positionId)!==String(positionId)
+    || !nonTpExit || !fullVolume || !exactDeals) return null;
+  const schema=d1?'':'trading_storage.';
+  const args=[String(workspaceId),String(groupId),String(legId),String(tradeAccountId),String(positionId),String(snapshot.accountId),String(snapshot.serverName),environment,`trade-account:${tradeAccountId}`];
+  const values=d1?[]:args;
+  const p=n=>{if(d1){values.push(args[n-1]);return'?';}return'$'+n;};
+  const sql=`EXISTS(SELECT 1 FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id
+    WHERE g.workspace_id=${p(1)} AND g.runtime_group_id=${p(2)} AND l.runtime_leg_id=${p(3)}
+    AND g.trade_account_id=${p(4)} AND l.broker_position_id=${p(5)} AND l.status='OPEN' AND g.position_mode='HEDGED')
+    AND (SELECT COUNT(*) FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id
+      WHERE g.workspace_id=${p(1)} AND g.trade_account_id=${p(4)} AND l.broker_position_id=${p(5)}
+      AND l.status IN ('OPEN','PENDING','PLANNED'))=1
+    AND EXISTS(SELECT 1 FROM ${schema}trade_accounts WHERE workspace_id=${p(1)} AND id=${p(4)}
+      AND account_id=${p(6)} AND server_name=${p(7)} AND LOWER(environment)=${p(8)}
+      AND LOWER(platform)='mt5' AND is_active=${d1?'1':'TRUE'})
+    AND NOT EXISTS(SELECT 1 FROM ${schema}trading_account_followers WHERE workspace_id=${p(1)}
+      AND (parent_account_id=${p(4)} OR follower_account_id=${p(4)}))
+    AND NOT EXISTS(SELECT 1 FROM ${schema}destination_deliveries WHERE workspace_id=${p(1)}
+      AND destination_type IN ('mt5','ctrader') AND (destination_ref IS NULL OR destination_ref IN (${p(4)}${d1?'':'::text'},${p(9)}))
+      AND (status IN ('PENDING','RETRYABLE','UNCERTAIN') OR failure_class='STATE_BINDING_PENDING'))`;
+  return {sql,values};
 }
 
 function pgUpsertSql(table, row, conflictColumns, schema = 'trading_storage') {
   const columns = Object.keys(row);
-  const values = Object.values(row);
+  const values = columns.map(column=>PG_JSON_COLUMNS.has(column)&&row[column]!=null ? JSON.stringify(row[column]) : row[column]);
   const conflict = conflictColumns.join(', ');
   const updates = columns.filter(column => !conflictColumns.includes(column)).map(column => `${column} = EXCLUDED.${column}`);
-  const sql = `INSERT INTO ${schema}.${table} (${columns.join(', ')}) VALUES (${placeholders(columns.length).join(', ')}) ON CONFLICT (${conflict}) DO UPDATE SET ${updates.join(', ')} RETURNING id`;
+  const sql = `INSERT INTO ${schema}.${table} (${columns.join(', ')}) VALUES (${placeholders(columns.length).map((p,i)=>PG_JSON_COLUMNS.has(columns[i]) ? `${p}::jsonb` : p).join(', ')}) ON CONFLICT (${conflict}) DO UPDATE SET ${updates.join(', ')} RETURNING id`;
   return { sql, values };
 }
 
@@ -85,6 +180,8 @@ function toCandidate(row) {
     lots: Number(row.lots), executedLots: asNumberOrNull(row.executed_lots), brokerPositionId: String(row.broker_position_id || ''),
     stopLoss: asNumberOrNull(row.stop_loss ?? group.stop_loss), takeProfit: asNumberOrNull(row.take_profit),
     lastBrokerObservedAt: row.last_broker_observed_at ? new Date(row.last_broker_observed_at).getTime() : undefined,
+    lastBrokerStatus: row.last_broker_status == null ? null : String(row.last_broker_status),
+    lastBrokerSourceVersion: row.last_broker_source_version == null ? null : String(row.last_broker_source_version),
     lastBrokerSnapshotFingerprint: row.last_broker_snapshot_fingerprint == null ? null : String(row.last_broker_snapshot_fingerprint),
     createdAt: row.created_at ? new Date(row.created_at).getTime() : undefined,
   };
@@ -99,29 +196,55 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
   if (!authority || !['d1', 'postgres'].includes(authority.kind)) throw new TypeError('Resolved D1 or PostgreSQL authority is required');
   if (authority.kind === 'postgres' && !postgresDatabase) throw new TypeError('Connected PostgreSQL database is required');
 
-  async function saveGroup(group) {
+  async function saveGroup(group, { expectedVersion = null, onlineRepair = null } = {}) {
+    if (expectedVersion !== null && (typeof expectedVersion !== 'string' || !expectedVersion || expectedVersion.length > 250000)) throw new Error('INVALID_TRADE_STATE_REPAIR_VERSION');
     const rows = groupToPersistenceRows(group);
+    const onlineGuard = onlineRepair ? onlineClosureGuard(authority.kind==='d1',group.workspaceId,group.id,
+      onlineRepair.legId,group.tradeAccountId,onlineRepair.brokerPositionId,onlineRepair.snapshot) : null;
+    if (onlineRepair && (!expectedVersion || !onlineGuard || !rows.legs.some(l=>l.runtime_leg_id===String(onlineRepair.legId)
+      && l.broker_position_id===String(onlineRepair.brokerPositionId) && l.status==='CLOSED' && l.last_broker_status==='CLOSURE_RECONCILED'))) {
+      throw new Error('ONLINE_CLOSURE_NOT_ELIGIBLE');
+    }
     const event = {
       authorityEpoch: authority.authorityEpoch,
       direction: authority.kind === 'd1' ? 'd1_to_postgres' : 'postgres_to_d1',
-      idempotencyKey: `trade-state:${idFactory()}`,
+      idempotencyKey: `trade-state:${expectedVersion === null ? idFactory() : globalThis.crypto.randomUUID()}`,
       entityType: 'trade_state_group', entityId: `${rows.group.workspace_id}:${rows.group.runtime_group_id}`,
       operation: 'upsert', payload: { group: rows.group, legs: rows.legs },
     };
     if (authority.kind === 'd1') {
       const groupId = idFactory();
+      const terminalGuard = d1TerminalGuard(rows);
+      const authoritySql = `EXISTS (SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=? AND writes_fenced=0)`;
+      // For a repair, reserve the outbox mutation conditionally inside the
+      // same transaction BEFORE changing the versioned rows. A rejected
+      // version never writes any domain state or advances the sequence.
+      const claimGuard = expectedVersion === null ? null : {
+        sql: `EXISTS (SELECT 1 FROM trading_replication_journal WHERE direction=? AND authority_epoch=? AND idempotency_key=?)`,
+        values: [event.direction, authority.authorityEpoch, event.idempotencyKey],
+      };
+      const writeGuard = claimGuard || terminalGuard;
       const groupWrite = d1UpsertStatement(authority.binding, 'position_groups', rows.group, {
-        id: groupId, conflict: ['workspace_id', 'runtime_group_id'], guardValues: [authority.authorityEpoch],
+        id: groupId, conflict: ['workspace_id', 'runtime_group_id'], guardValues: [authority.authorityEpoch], terminalGuard: writeGuard,
       });
       const statements = [groupWrite, ...rows.legs.map((leg, index) => d1LegUpsertStatement(
-        authority.binding, leg, idFactory(), rows.group, authority.authorityEpoch,
+        authority.binding, leg, idFactory(), rows.group, authority.authorityEpoch, writeGuard,
       ))];
-      const guardSql = `EXISTS (SELECT 1 FROM trading_storage_control WHERE singleton_id = 1 AND active_authority = 'd1' AND authority_epoch = ? AND writes_fenced = 0)`;
+      const versionCheck = expectedVersion === null ? '' : ` AND EXISTS(SELECT 1 FROM position_groups g WHERE g.workspace_id=? AND g.runtime_group_id=? AND ${d1RepairVersionSql}=?)`;
+      const versionValues = expectedVersion === null ? [] : [rows.group.workspace_id,rows.group.runtime_group_id,expectedVersion];
+      const guardSql = `${authoritySql} AND (${terminalGuard.sql})${versionCheck}${onlineGuard ? ` AND (${onlineGuard.sql})` : ''}`;
       const journal = prepareD1ReplicationAppendStatements(authority.binding, event, {
-        now: () => now(), guardSql, guardValues: [authority.authorityEpoch],
+        now: () => now(), guardSql, guardValues: [authority.authorityEpoch, ...terminalGuard.values, ...versionValues, ...(onlineGuard?.values || [])],
       });
-      const results = await authority.binding.batch([...statements, ...journal.statements]);
-      if (Number(results?.[0]?.meta?.changes || 0) !== 1) throw new Error('Trading storage authority changed or write-fenced during trade-state update');
+      const results = await authority.binding.batch(claimGuard ? [...journal.statements,...statements] : [...statements,...journal.statements]);
+      if (claimGuard && Number(results?.[1]?.meta?.changes || 0) !== 1) {
+        await verifyTradingStorageAuthority(authority,{postgresDatabase});
+        throw new Error('TRADE_STATE_REPAIR_VERSION_CONFLICT');
+      }
+      if (Number(results?.[claimGuard ? 2 : 0]?.meta?.changes || 0) !== 1) {
+        await verifyTradingStorageAuthority(authority, { postgresDatabase });
+        throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
+      }
     } else {
       await postgresDatabase.transaction(async query => {
         const result = await query(`SELECT active_authority, authority_epoch, writes_fenced FROM trading_storage.authority_control WHERE singleton_id = 1 FOR SHARE`);
@@ -129,10 +252,26 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
         if (!row || row.active_authority !== 'postgres' || Number(row.authority_epoch) !== Number(authority.authorityEpoch) || row.writes_fenced !== false) {
           throw new Error('Trading storage authority changed or is fenced during trade-state update');
         }
+        if (expectedVersion !== null) {
+          const current = (await query(`SELECT to_jsonb(g) AS raw_group FROM trading_storage.position_groups g
+            WHERE workspace_id=$1 AND runtime_group_id=$2 FOR UPDATE`,[rows.group.workspace_id,rows.group.runtime_group_id])).rows?.[0]?.raw_group;
+          if (!current) throw new Error('TRADE_STATE_REPAIR_VERSION_CONFLICT');
+          const currentLegs = (await query(`SELECT to_jsonb(l) AS raw_leg FROM trading_storage.position_legs l
+            WHERE position_group_id=$1 ORDER BY id FOR UPDATE`,[current.id])).rows?.map(r=>r.raw_leg) || [];
+          if (pgRepairVersion(current,currentLegs) !== expectedVersion) throw new Error('TRADE_STATE_REPAIR_VERSION_CONFLICT');
+        }
+        if (onlineGuard) {
+          // Lock the account during the conditional repair. Follower links and
+          // outstanding account deliveries are rechecked in this transaction.
+          await query('SELECT id FROM trading_storage.trade_accounts WHERE workspace_id=$1 AND id=$2 FOR UPDATE',[group.workspaceId,group.tradeAccountId]);
+          const eligible=(await query(`SELECT (${onlineGuard.sql}) AS eligible`,onlineGuard.values)).rows?.[0];
+          if (eligible?.eligible!==true) throw new Error('ONLINE_CLOSURE_NOT_ELIGIBLE');
+        }
         const groupUpsert = pgUpsertSql('position_groups', rows.group, ['workspace_id', 'runtime_group_id']);
         const saved = await query(groupUpsert.sql, groupUpsert.values);
         const groupId = saved.rows?.[0]?.id;
         if (!groupId) throw new Error('Trade-state group upsert did not return its row id');
+        await assertPostgresTerminalGuard(query, groupId, rows.legs);
         for (const leg of rows.legs) {
           const legRow = { ...leg, position_group_id: groupId };
           delete legRow.id;
@@ -154,6 +293,25 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     }
     const result = await postgresDatabase.query(`SELECT g.*, COALESCE(jsonb_agg(to_jsonb(l) ORDER BY l.target_index) FILTER (WHERE l.id IS NOT NULL), '[]'::jsonb) AS position_legs FROM trading_storage.position_groups g LEFT JOIN trading_storage.position_legs l ON l.position_group_id = g.id WHERE g.workspace_id = $1 AND (g.runtime_group_id = $2 OR g.id::text = $2) GROUP BY g.id ORDER BY CASE WHEN g.runtime_group_id = $2 THEN 0 ELSE 1 END LIMIT 1`, [String(workspaceId), String(groupId)]);
     return result.rows?.[0] ? persistenceRowsToGroup(result.rows[0]) : null;
+  }
+
+  // Coherent, read-only group and version snapshot for conditional repair.
+  // No ordinary trading reads use this extra version representation.
+  async function loadGroupForRepair(workspaceId, groupId) {
+    await verifyTradingStorageAuthority(authority,{postgresDatabase});
+    if (authority.kind === 'd1') {
+      const row=await authority.binding.prepare(`SELECT ${d1RepairVersionSql} AS version FROM position_groups g
+        WHERE g.workspace_id=? AND g.runtime_group_id=? LIMIT 1`).bind(String(workspaceId),String(groupId)).first();
+      if(!row?.version)return null;
+      const parsed=JSON.parse(row.version);
+      return {group:persistenceRowsToGroup({...decodeD1Row(parsed.group),position_legs:parsed.legs.map(decodeD1Row)}),version:row.version};
+    }
+    const row=(await postgresDatabase.query(`SELECT to_jsonb(g) AS raw_group,
+      COALESCE(jsonb_agg(to_jsonb(l) ORDER BY l.id) FILTER (WHERE l.id IS NOT NULL),'[]'::jsonb) AS raw_legs
+      FROM trading_storage.position_groups g LEFT JOIN trading_storage.position_legs l ON l.position_group_id=g.id
+      WHERE g.workspace_id=$1 AND g.runtime_group_id=$2 GROUP BY g.id LIMIT 1`,[String(workspaceId),String(groupId)])).rows?.[0];
+    if(!row?.raw_group)return null;
+    return {group:persistenceRowsToGroup({...row.raw_group,position_legs:row.raw_legs}),version:pgRepairVersion(row.raw_group,row.raw_legs)};
   }
 
   async function loadActive(workspaceId) {
@@ -187,14 +345,14 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
   async function listPendingOrderLifecycles({ limit = 200 } = {}) {
     await verifyTradingStorageAuthority(authority, { postgresDatabase });
     const size = Math.max(1, Math.min(500, Math.trunc(Number(limit) || 200)));
-    const sql = `SELECT l.workspace_id, l.runtime_leg_id, l.broker_order_id, l.created_at, g.runtime_group_id, g.trade_account_id, g.canonical_symbol
+    const sql = `SELECT l.workspace_id, l.runtime_leg_id, l.broker_order_id, l.created_at, l.lots, l.requested_lots, l.lifecycle_role, l.parent_leg_id, l.originating_order_id, l.last_broker_observed_at, g.runtime_group_id, g.trade_account_id, g.canonical_symbol
       FROM ${authority.kind === 'd1' ? '' : 'trading_storage.'}position_legs l JOIN ${authority.kind === 'd1' ? '' : 'trading_storage.'}position_groups g ON g.id = l.position_group_id
       WHERE l.status = 'PENDING' AND l.lifecycle_tracking_enabled = ${authority.kind === 'd1' ? '1' : 'true'} AND l.broker_order_id IS NOT NULL
       ORDER BY l.created_at ASC, l.id ASC LIMIT ${authority.kind === 'd1' ? '?' : '$1'}`;
     const rows = authority.kind === 'd1'
       ? (await authority.binding.prepare(sql).bind(size).all()).results || []
       : (await postgresDatabase.query(sql, [size])).rows || [];
-    return rows.map(row => ({ workspaceId: String(row.workspace_id), groupId: String(row.runtime_group_id || ''), tradeAccountId: String(row.trade_account_id || ''), legId: String(row.runtime_leg_id || ''), brokerOrderId: String(row.broker_order_id || ''), symbol: String(row.canonical_symbol || ''), createdAt: row.created_at ? new Date(row.created_at).getTime() : undefined }))
+    return rows.map(row => ({ workspaceId: String(row.workspace_id), groupId: String(row.runtime_group_id || ''), tradeAccountId: String(row.trade_account_id || ''), legId: String(row.runtime_leg_id || ''), brokerOrderId: String(row.broker_order_id || ''), symbol: String(row.canonical_symbol || ''), createdAt: row.created_at ? new Date(row.created_at).getTime() : undefined, requestedLots: row.requested_lots == null ? Number(row.lots) : Number(row.requested_lots), lifecycleRole: row.lifecycle_role ?? null, parentLegId: row.parent_leg_id ?? null, originatingOrderId: row.originating_order_id ?? null, lastBrokerObservedAt: row.last_broker_observed_at ? new Date(row.last_broker_observed_at).getTime() : null }))
       .filter(row => row.workspaceId && row.groupId && row.tradeAccountId && row.legId && row.brokerOrderId && row.symbol);
   }
 
@@ -204,17 +362,17 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     const schema = authority.kind === 'd1' ? '' : 'trading_storage.';
     const sql = authority.kind === 'd1'
       ? `SELECT 1 AS found FROM ${schema}position_groups WHERE workspace_id=? AND (source_event_id=? OR EXISTS (SELECT 1 FROM json_each(COALESCE(source_event_ids,'[]')) WHERE value=?)) LIMIT 1`
-      : `SELECT 1 AS found FROM ${schema}position_groups WHERE workspace_id=$1 AND (source_event_id=$2 OR source_event_ids @> $3::jsonb) LIMIT 1`;
+      : `SELECT 1 AS found FROM ${schema}position_groups WHERE workspace_id=$1 AND (source_event_id=$2 OR source_event_ids @> $3::text[]) LIMIT 1`;
     const values = authority.kind === 'd1'
       ? [String(workspaceId), String(eventId), String(externalEventId || '')]
-      : [String(workspaceId), String(eventId), JSON.stringify([String(externalEventId || '')])];
+      : [String(workspaceId), String(eventId), [String(externalEventId || '')]];
     const rows = authority.kind === 'd1'
       ? (await authority.binding.prepare(sql).bind(...values).all()).results || []
       : (await postgresDatabase.query(sql, values)).rows || [];
     return rows.length > 0;
   }
 
-  async function listBrokerTpProtectionCandidates({ pageSize = 50, pageSeed = 0, observationDueBefore = null } = {}) {
+  async function listBrokerTpProtectionCandidates({ pageSize = 50, pageSeed = 0, observationDueBefore = null, repairMode = false } = {}) {
     const limit = Math.max(1, Math.min(500, Math.trunc(Number(pageSize)) || 50));
     // `pageSeed` remains part of the call contract for compatibility with
     // older runtimes, but due ordering is now the durable fairness mechanism.
@@ -230,24 +388,69 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     // still null and later completion legs already have targets. The previous
     // TP-only eligibility rule silently skipped exactly that broker position.
     const eligiblePositionPredicate = '1=1';
-    const duePredicate = observationDueBefore
+    const duePredicate = observationDueBefore && !repairMode
       ? `(l.last_broker_observed_at IS NULL OR l.last_broker_observed_at < ${authority.kind === 'd1' ? '?' : '$1'}) AND`
       : '';
-    const dueValues = observationDueBefore ? [String(observationDueBefore)] : [];
+    const dueValues = observationDueBefore && !repairMode ? [String(observationDueBefore)] : [];
     const limitParam = authority.kind === 'd1' ? '?' : `$${dueValues.length + 1}`;
-    const rowsSql = `SELECT l.workspace_id, l.position_group_id, l.runtime_leg_id, l.target_index, l.logical_target_index, l.lots, l.executed_lots, l.broker_position_id, l.stop_loss, l.take_profit, l.last_broker_observed_at, l.last_broker_snapshot_fingerprint, l.created_at,
+    // Maintenance scans rotate bounded pages even if the first page contains
+    // unresolved or follower-linked records that must not be mutated.
+    let offset = 0;
+    if (repairMode) {
+      const countSql = `SELECT COUNT(*) AS total FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id
+        WHERE l.status='OPEN' AND g.status='OPEN' AND l.broker_position_id IS NOT NULL`;
+      const countRow = authority.kind === 'd1' ? await authority.binding.prepare(countSql).first()
+        : (await postgresDatabase.query(countSql)).rows?.[0];
+      const pages = Math.max(1, Math.ceil(Number(countRow?.total || 0) / limit));
+      offset = (Math.max(0, Math.trunc(Number(pageSeed) || 0)) % pages) * limit;
+    }
+    const repairOffset = repairMode ? (authority.kind === 'd1' ? ' OFFSET ?' : ' OFFSET $2') : '';
+    const orderBy = repairMode ? 'l.created_at ASC, l.id ASC'
+      : 'CASE WHEN l.last_broker_observed_at IS NULL THEN 0 ELSE 1 END, l.last_broker_observed_at ASC, l.created_at ASC, l.id ASC';
+    const queryValues = [...dueValues, limit, ...(repairMode ? [offset] : [])];
+    const rowsSql = `SELECT l.workspace_id, l.position_group_id, l.runtime_leg_id, l.target_index, l.logical_target_index, l.lots, l.executed_lots, l.broker_position_id, l.stop_loss, l.take_profit, l.last_broker_observed_at, l.last_broker_status, l.last_broker_source_version, l.last_broker_snapshot_fingerprint, l.created_at,
       g.runtime_group_id, g.trade_account_id, g.source_event_id, g.source_instance_id, g.source_event_ids, g.thread_id, g.canonical_symbol, g.side, g.order_type, g.entry, g.stop_loss AS group_stop_loss, g.status AS group_status, g.created_at AS group_created_at, g.updated_at AS group_updated_at
       FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id WHERE ${duePredicate} l.status='OPEN' AND g.status='OPEN' AND l.broker_position_id IS NOT NULL AND ${eligiblePositionPredicate}
-      ORDER BY CASE WHEN l.last_broker_observed_at IS NULL THEN 0 ELSE 1 END, l.last_broker_observed_at ASC, l.created_at ASC, l.id ASC LIMIT ${limitParam}`;
+      ORDER BY ${orderBy} LIMIT ${limitParam}${repairOffset}`;
     let rows;
-    if (authority.kind === 'd1') rows = (await authority.binding.prepare(rowsSql).bind(...dueValues, limit).all()).results || [];
-    else rows = (await postgresDatabase.query(rowsSql, [...dueValues, limit])).rows || [];
+    if (authority.kind === 'd1') rows = (await authority.binding.prepare(rowsSql).bind(...queryValues).all()).results || [];
+    else rows = (await postgresDatabase.query(rowsSql, queryValues)).rows || [];
     return rows.map(row => toCandidate({ ...row, position_groups: {
       runtime_group_id: row.runtime_group_id, trade_account_id: row.trade_account_id, source_event_id: row.source_event_id,
       source_instance_id: row.source_instance_id, source_event_ids: row.source_event_ids, thread_id: row.thread_id,
       canonical_symbol: row.canonical_symbol, side: row.side, order_type: row.order_type, entry: row.entry,
       stop_loss: row.group_stop_loss, created_at: row.group_created_at, updated_at: row.group_updated_at,
     } })).filter(validCandidate);
+  }
+
+  /**
+   * Read-only discovery of suspected terminal positions. No date predicate:
+   * broker activity evidence, not age, selects candidates. The row identity
+   * and version are captured for a later separately authorized CAS repair.
+   * This query does not prove closure, and is never used to exclude a leg
+   * from normal monitoring.
+   */
+  async function listHistoricalClosureCandidates({ workspaceId, afterId = null, pageSize = 100 } = {}) {
+    if (!String(workspaceId || '').trim()) throw new TypeError('workspaceId is required');
+    await verifyTradingStorageAuthority(authority, { postgresDatabase });
+    const d1 = authority.kind === 'd1';
+    const schema = d1 ? '' : 'trading_storage.';
+    const params = [String(workspaceId)];
+    const slot = value => { params.push(value); return d1 ? '?' : '$' + params.length; };
+    const cursor = afterId == null ? '' : `AND l.id > ${slot(String(afterId))}`;
+    const limit = slot(Math.max(1, Math.min(200, Math.trunc(Number(pageSize)) || 100)));
+    const sql = `SELECT l.id AS row_id, l.workspace_id, l.runtime_leg_id, l.broker_position_id,
+      l.status AS leg_status, l.updated_at AS leg_updated_at, l.last_broker_observed_at,
+      l.last_broker_status, l.last_broker_source_version, l.remaining_lots,
+      g.runtime_group_id, g.trade_account_id, g.status AS group_status, g.updated_at AS group_updated_at
+      FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id AND g.workspace_id=l.workspace_id
+      WHERE l.workspace_id=${d1?'?':'$1'} AND l.status='OPEN' AND l.broker_position_id IS NOT NULL
+      AND ((l.last_broker_status='ACTIVITY_CONFIRMED' AND l.last_broker_source_version IN ('STOP_LOSS','MANUAL','TAKE_PROFIT'))
+        OR l.last_broker_status='TP_CONFIRMED') ${cursor}
+      ORDER BY l.id ASC LIMIT ${limit}`;
+    const rows = d1 ? (await authority.binding.prepare(sql).bind(...params).all()).results || []
+      : (await postgresDatabase.query(sql, params)).rows || [];
+    return { candidates: rows, nextCursor: rows.length ? String(rows[rows.length-1].row_id) : null };
   }
 
   /**
@@ -302,6 +505,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
         )
           AND runtime_leg_id = ?
           AND (last_broker_observed_at IS NULL OR last_broker_observed_at < ?)
+          AND NOT (status='CLOSED' AND COALESCE(last_broker_status,'')='CLOSURE_RECONCILED')
           AND EXISTS (
             SELECT 1 FROM trading_storage_control
             WHERE singleton_id = 1 AND active_authority = 'd1'
@@ -315,9 +519,9 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
           guardSql: `EXISTS (
             SELECT 1 FROM position_legs l JOIN position_groups g ON g.id = l.position_group_id
             WHERE g.workspace_id = ? AND g.runtime_group_id = ? AND l.runtime_leg_id = ?
-              AND l.last_broker_observed_at = ?
+              AND l.last_broker_observed_at = ? AND l.last_broker_status = ?
           )`,
-          guardValues: [String(workspaceId), String(groupId), String(legId), observedIso],
+          guardValues: [String(workspaceId), String(groupId), String(legId), observedIso, status],
         });
         statements.push(...journal.statements);
       }
@@ -344,7 +548,14 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
         'last_broker_observed_at = $1', 'last_broker_source_version = $2',
         'last_broker_status = $3', 'last_broker_snapshot_fingerprint = $4',
       ];
-      if (dealIds.length) { values.push(JSON.stringify(dealIds)); assignments.push('broker_deal_ids = $5::jsonb'); }
+      if (dealIds.length) { values.push(JSON.stringify(dealIds)); assignments.push(`broker_deal_ids = $${values.length}::jsonb`); }
+      // Match the D1 patch exactly: omission preserves the sibling value,
+      // while an explicitly supplied null removes that protection.
+      for (const field of ['stop_loss', 'take_profit']) {
+        if (!Object.hasOwn(patch, field)) continue;
+        values.push(patch[field]);
+        assignments.push(`${field} = $${values.length}`);
+      }
       const workspaceParam = values.length + 1;
       const groupParam = values.length + 2;
       const legParam = values.length + 3;
@@ -356,6 +567,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
         WHERE l.position_group_id = g.id AND g.workspace_id = $${workspaceParam}
           AND g.runtime_group_id = $${groupParam} AND l.runtime_leg_id = $${legParam}
           AND (l.last_broker_observed_at IS NULL OR l.last_broker_observed_at < $${observedParam})
+          AND NOT (l.status='CLOSED' AND COALESCE(l.last_broker_status,'')='CLOSURE_RECONCILED')
         RETURNING l.id
       `, values);
       if (!updated.rows?.[0]?.id) return { outcome: 'STALE' };
@@ -364,5 +576,58 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     });
   }
 
-  return { saveGroup, loadGroup, loadActive, listPendingOrderLifecycles, hasSourceEventGroup, listBrokerTpProtectionCandidates, recordBrokerObservation };
+  // Conservative maintenance-only eligibility: no new broker commands,
+  // no competing open binding, no enabled follower relationship and no
+  // unresolved delivery obligation in this workspace. A missing schema or
+  // unavailable authority fails closed. Caller must also drain ingress and
+  // consumers; these reads are not a distributed execution lock.
+  async function checkBrokerActivityRepairEligibility(workspaceId, groupId, legId, tradeAccountId, brokerPositionId, snapshot = {}) {
+    await verifyTradingStorageAuthority(authority, { postgresDatabase });
+    const d1 = authority.kind === 'd1';
+    const schema = d1 ? '' : 'trading_storage.';
+    const controls = d1 ? 'trading_runtime_controls' : 'trading_storage.runtime_controls';
+    const environment = String(snapshot.environment || '').toLowerCase();
+    if (!snapshot.accountId || !snapshot.serverName || !['demo', 'live'].includes(environment)
+      || snapshot.isLive !== (environment === 'live')) return { eligible: false, reason: 'BROKER_IDENTITY_UNVERIFIED' };
+    const args = [String(workspaceId), String(groupId), String(legId), String(tradeAccountId), String(brokerPositionId),
+      String(snapshot.accountId), String(snapshot.serverName), environment];
+    const params = d1 ? [] : args;
+    const p = n => { if (d1) { params.push(args[n - 1]); return '?'; } return '$' + n; };
+    const sql = `SELECT
+      (SELECT COUNT(*) FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id
+        WHERE g.workspace_id=${p(1)} AND g.runtime_group_id=${p(2)} AND l.runtime_leg_id=${p(3)}
+          AND g.trade_account_id=${p(4)} AND l.broker_position_id=${p(5)} AND l.status='OPEN') AS exact_binding,
+      (SELECT COUNT(*) FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id
+        WHERE g.workspace_id=${p(1)} AND g.trade_account_id=${p(4)} AND l.broker_position_id=${p(5)}
+          AND l.status IN ('OPEN','PENDING','PLANNED')) AS active_bindings,
+      (SELECT COUNT(*) FROM ${schema}trade_accounts WHERE workspace_id=${p(1)} AND id=${p(4)}
+        AND account_id=${p(6)} AND server_name=${p(7)} AND LOWER(environment)=${p(8)}
+        AND LOWER(platform)='mt5' AND is_active=${d1?'1':'TRUE'}) AS account_identity,
+      (SELECT COUNT(*) FROM ${schema}trading_account_followers WHERE workspace_id=${p(1)}
+        AND (parent_account_id=${p(4)} OR follower_account_id=${p(4)})) AS follower_links,
+      (SELECT COUNT(*) FROM ${schema}destination_deliveries WHERE workspace_id=${p(1)}
+        AND (status IN ('PENDING','RETRYABLE','UNCERTAIN') OR failure_class='STATE_BINDING_PENDING')) AS unresolved_deliveries,
+      (SELECT COUNT(*) FROM ${controls} WHERE control_key IN ('trading_access_enabled','broker_execution_enabled','live_broker_execution_enabled')
+        AND enabled=${d1?'0':'FALSE'}) AS disabled_controls`;
+    const row = d1 ? await authority.binding.prepare(sql).bind(...params).first()
+      : (await postgresDatabase.query(sql, params)).rows?.[0];
+    if (!row || Number(row.disabled_controls) !== 3) return { eligible: false, reason: 'MAINTENANCE_CONTROLS_NOT_DISABLED' };
+    if (Number(row.account_identity) !== 1) return { eligible: false, reason: 'BROKER_IDENTITY_UNVERIFIED' };
+    if (Number(row.exact_binding) !== 1 || Number(row.active_bindings) !== 1) return { eligible: false, reason: 'POSITION_BINDING_NOT_UNIQUE' };
+    if (Number(row.follower_links) !== 0) return { eligible: false, reason: 'FOLLOWER_REVIEW_REQUIRED' };
+    if (Number(row.unresolved_deliveries) !== 0) return { eligible: false, reason: 'DELIVERY_REVIEW_REQUIRED' };
+    return { eligible: true };
+  }
+
+  async function checkOnlineBrokerClosureEligibility(workspaceId,groupId,legId,tradeAccountId,positionId,snapshot) {
+    await verifyTradingStorageAuthority(authority,{postgresDatabase});
+    const guard=onlineClosureGuard(authority.kind==='d1',workspaceId,groupId,legId,tradeAccountId,positionId,snapshot);
+    if(!guard)return{eligible:false,reason:'ONLINE_CLOSURE_NOT_ELIGIBLE'};
+    const sql=`SELECT (${guard.sql}) AS eligible`;
+    const result=authority.kind==='d1' ? await authority.binding.prepare(sql).bind(...guard.values).first()
+      : (await postgresDatabase.query(sql,guard.values)).rows?.[0];
+    return {eligible:result?.eligible===true||result?.eligible===1};
+  }
+
+  return { saveGroup, loadGroup, loadGroupForRepair, checkOnlineBrokerClosureEligibility, loadActive, listPendingOrderLifecycles, hasSourceEventGroup, listBrokerTpProtectionCandidates, recordBrokerObservation, checkBrokerActivityRepairEligibility, listHistoricalClosureCandidates };
 }

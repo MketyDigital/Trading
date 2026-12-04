@@ -144,3 +144,27 @@ test('overlapping 15-minute VIP cron skips replication already run by the one-mi
   assert.deepEqual(result.replication, { ok: true, skipped: true });
   assert.deepEqual(result.vipLifecycle, { ok: true, processedWorkspaces: 0 });
 });
+
+test('broker activity maintenance cron runs only replication and the state repair scan', async () => {
+  let repairs = 0; let replications = 0;
+  const unexpected = async () => { throw new Error('ordinary trading scheduler must not run in drained maintenance'); };
+  const entry = createTradingV1Entrypoint({
+    legacy: { fetch: unexpected, scheduled: unexpected },
+    persistenceRuntimeFactory: async () => ({ async close() {} }),
+    persistenceRuntimeEnabled: () => true,
+    replicationRuntimeFactory: async () => ({ async run() { replications++; return { ok: true }; }, async close() {} }),
+    recoveryRuntime: unexpected, orphanSignalRecoveryRuntime: unexpected,
+    destinationRetryRuntime: unexpected, bindingRepairRuntime: unexpected,
+    brokerTpProtectionRuntime: async () => { repairs++; return { status: 'ok', reconciled: 1 }; },
+  });
+  const env = { BROKER_ACTIVITY_RECONCILIATION_MODE: 'maintenance', BROKER_ACTIVITY_RECONCILIATION_DRAINED: 'true' };
+  assert.equal((await entry.scheduled({ cron: RECOVERY_CRON }, { ...env, BROKER_ACTIVITY_RECONCILIATION_DRAINED: 'false' }, {})).reason, 'MAINTENANCE_RECONCILIATION_NOT_READY');
+  assert.equal(repairs, 0);
+  const result = await entry.scheduled({ cron: RECOVERY_CRON }, env, {});
+  assert.equal(result.skippedOtherScheduledWork, true);
+  assert.equal(result.brokerTpProtection.reconciled, 1);
+  assert.equal(repairs, 1);
+  assert.equal(replications, 1);
+  assert.equal((await entry.scheduled({ cron: LEGACY_CRON }, env, {})).reason, 'BROKER_REPAIR_MAINTENANCE');
+  assert.equal(repairs, 1);
+});

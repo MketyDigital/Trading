@@ -1,0 +1,58 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { createPostgresTradingDatabase } from '../src/persistence/postgres_database.js';
+import { createTradingTradeStatePersistence } from '../src/persistence/trading_trade_state_repository.js';
+import { groupToPersistenceRows } from '../src/persistence/trade_state_mapping.js';
+import { applyTradingTradeStateReplicationEvent } from '../src/persistence/trading_trade_state_replication.js';
+
+const url=process.env.TRADING_TEST_POSTGRES_URL;
+test('real disposable PostgreSQL: authority, JSON/array types, versioned closure and replica observation', {skip:!url},async()=>{
+  const parsed=new URL(url);
+  assert.equal(parsed.protocol,'postgresql:');
+  assert.equal(parsed.hostname,'127.0.0.1');
+  assert.equal(parsed.username,'trading_ci');
+  assert.equal(parsed.pathname,'/trading_ci');
+  const db=await createPostgresTradingDatabase({connectionString:url});
+  try{
+    // Never use an existing schema or any deployed credentials.
+    await db.query('CREATE SCHEMA trading_storage');
+    const dir=new URL('../db/postgres-migrations/',import.meta.url);
+    for(const file of readdirSync(dir).filter(x=>x.endsWith('.sql')).sort())await db.query(readFileSync(new URL(file,dir),'utf8'));
+    await db.query("UPDATE trading_storage.authority_control SET active_authority='postgres',writes_fenced=false WHERE singleton_id=1");
+    await db.query("UPDATE trading_storage.runtime_controls SET enabled=true WHERE control_key<>'live_broker_execution_enabled'");
+    const workspaceId=randomUUID(),tradeAccountId=randomUUID();
+    await db.query('INSERT INTO trading_storage.trading_workspace_access(id) VALUES($1)',[workspaceId]);
+    await db.query("INSERT INTO trading_storage.trade_accounts(id,workspace_id,account_label,platform,account_id,environment,server_name) VALUES($1,$2,'Test','mt5','123','demo','Demo')",[tradeAccountId,workspaceId]);
+    const authority={kind:'postgres',authorityEpoch:1};
+    const store=createTradingTradeStatePersistence({authority,postgresDatabase:db});
+    const at=Date.now();
+    const group={id:'group-ci',workspaceId,tradeAccountId,symbol:'EURUSD',side:'BUY',orderType:'MARKET',status:'OPEN',createdAt:at-10000,updatedAt:at-1000,
+      sourceEventIds:['source-event-1'],entry:{kind:'MARKET'},legs:[{legId:'leg-ci',targetIndex:1,status:'OPEN',lots:0.02,executedLots:0.02,brokerPositionId:'position-ci',stopLoss:1.1,brokerDealIds:['entry']}]};
+    await store.saveGroup(group);
+    assert.equal(await store.hasSourceEventGroup(workspaceId,randomUUID(),'source-event-1'),true);
+    assert.deepEqual((await store.loadGroup(workspaceId,group.id)).legs[0].brokerDealIds,['entry']);
+    const initial=await store.loadGroupForRepair(workspaceId,group.id);
+    await store.recordBrokerObservation(workspaceId,group.id,'leg-ci',{observedAt:at,status:'PROTECTION_SYNCED',stopLoss:1.11,takeProfit:null,dealIds:['entry']});
+    const close=g=>({...g,status:'CLOSED',updatedAt:at+1000,legs:[{...g.legs[0],status:'CLOSED',lots:0,closedAt:at+1000,lastBrokerObservedAt:at+1000,lastBrokerStatus:'CLOSURE_RECONCILED',lastBrokerSourceVersion:'FULL_BROKER_CLOSE_EVIDENCE',brokerDealIds:['entry','exit']}]});
+    await assert.rejects(store.saveGroup(close(initial.group),{expectedVersion:initial.version}),/TRADE_STATE_REPAIR_VERSION_CONFLICT/);
+    const proof={positionId:'position-ci',accountId:'123',serverName:'Demo',environment:'demo',isLive:false,isOpen:false,initialLots:0.02,closedLots:0.02,deals:[{dealId:'exit',positionId:'position-ci',lots:0.02,entry:'OUT',reason:'SL'}]};
+    const current=await store.loadGroupForRepair(workspaceId,group.id);
+    assert.equal(Number(current.group.legs[0].stopLoss),1.11);
+    assert.equal((await store.checkOnlineBrokerClosureEligibility(workspaceId,group.id,'leg-ci',tradeAccountId,'position-ci',proof)).eligible,true);
+    await store.saveGroup(close(current.group),{expectedVersion:current.version,onlineRepair:{legId:'leg-ci',brokerPositionId:'position-ci',snapshot:proof}});
+    const saved=await store.loadGroup(workspaceId,group.id);
+    assert.equal(saved.status,'CLOSED');assert.deepEqual(saved.legs[0].brokerDealIds,['entry','exit']);
+    await assert.rejects(store.saveGroup(group),/RECONCILED_TERMINAL_LEG_CONFLICT/);
+    // The passive replica must preserve JSON array types, not JSON strings.
+    await db.query("UPDATE trading_storage.authority_control SET active_authority='d1',authority_epoch=2,writes_fenced=true WHERE singleton_id=1");
+    const replicaGroup={...group,id:'replica-group',legs:[{...group.legs[0],legId:'replica-leg',brokerPositionId:'replica-position'}]};
+    const mapped=groupToPersistenceRows(replicaGroup);
+    const targetAuthority={kind:'postgres',authorityEpoch:2};
+    await applyTradingTradeStateReplicationEvent({direction:'d1_to_postgres',authorityEpoch:2,entityType:'trade_state_group',entityId:workspaceId+':replica-group',operation:'upsert',payload:mapped},{targetAuthority,postgresDatabase:db});
+    await applyTradingTradeStateReplicationEvent({direction:'d1_to_postgres',authorityEpoch:2,entityType:'trade_state_broker_observation',entityId:workspaceId+':replica-group:replica-leg',operation:'upsert',payload:{workspace_id:workspaceId,runtime_group_id:'replica-group',runtime_leg_id:'replica-leg',patch:{last_broker_observed_at:new Date(at+2000).toISOString(),last_broker_status:'ACTIVITY_CONFIRMED',broker_deal_ids:['exit-replica'],stop_loss:1.12}}},{targetAuthority,postgresDatabase:db});
+    const row=(await db.query("SELECT broker_deal_ids,jsonb_typeof(broker_deal_ids) AS kind,stop_loss FROM trading_storage.position_legs WHERE runtime_leg_id='replica-leg'")).rows[0];
+    assert.equal(row.kind,'array');assert.deepEqual(row.broker_deal_ids,['exit-replica']);assert.equal(Number(row.stop_loss),1.12);
+  }finally{await db.close();}
+});

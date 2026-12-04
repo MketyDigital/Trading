@@ -22,6 +22,8 @@ export function createPendingOrderLifecycleRuntime({
     const candidates = await loadCandidates();
     let applied = 0;
     let skipped = 0;
+    let unchangedPending = 0;
+    let snapshotRequests = 0;
     for (const row of candidates || []) {
       try {
         const account = await loadAccount(row.workspaceId, row.tradeAccountId);
@@ -45,6 +47,25 @@ export function createPendingOrderLifecycleRuntime({
           || text(snapshot.accountId) !== text(account.account_id ?? account.brokerAccountId)
           || text(snapshot.brokerOrderId) !== row.brokerOrderId
           || text(snapshot.environment).toLowerCase() !== environment) { skipped++; continue; }
+        // Scheduled-only optimization: the state store never mutates a
+        // PENDING snapshot. Keep suspicious/incomplete snapshots on the
+        // existing validation path and never filter fills or cancellations.
+        // Management preflight intentionally does not use this shortcut.
+        if (env.PENDING_ORDER_NOOP_FILTER_ENABLED !== 'false'
+          && snapshot.status === 'PENDING'
+          && typeof snapshot.remainingLots === 'number'
+          && Number.isFinite(snapshot.remainingLots) && snapshot.remainingLots > 0
+          && Number.isFinite(row.requestedLots) && row.requestedLots > 0
+          && Math.abs(snapshot.remainingLots - row.requestedLots) <= 1e-8
+          && (!row.lifecycleRole || row.lifecycleRole === 'PARENT') && !row.parentLegId
+          && (!row.originatingOrderId || row.originatingOrderId === row.brokerOrderId)
+          && (row.lastBrokerObservedAt == null || (Number.isFinite(row.lastBrokerObservedAt) && snapshot.observedAt >= row.lastBrokerObservedAt))
+          && Array.isArray(snapshot.fills) && snapshot.fills.length === 0
+          && Number.isFinite(snapshot.observedAt) && snapshot.observedAt >= 0) {
+          unchangedPending++;
+          continue;
+        }
+        snapshotRequests++;
         const result = await applySnapshot({
           workspaceId: row.workspaceId,
           groupId: row.groupId,
@@ -58,6 +79,6 @@ export function createPendingOrderLifecycleRuntime({
         skipped++;
       }
     }
-    return { status: 'ok', scanned: (candidates || []).length, applied, skipped };
+    return { status: 'ok', scanned: (candidates || []).length, applied, skipped, unchangedPending, snapshotRequests };
   };
 }

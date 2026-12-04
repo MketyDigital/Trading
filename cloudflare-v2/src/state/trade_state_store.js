@@ -2,6 +2,13 @@ import { correlateTradingEvent } from '../correlation/trade_correlator.js';
 
 const GROUP_PREFIX = 'group:';
 const ACTIVE_STATUSES = new Set(['OPEN', 'PLANNED', 'PENDING']);
+const ACTIVE_INDEXES = new WeakMap();
+
+function activeIndexFor(storage) {
+  if (!ACTIVE_INDEXES.has(storage)) ACTIVE_INDEXES.set(storage, { keys: null, generation: 0, writing: 0 });
+  return ACTIVE_INDEXES.get(storage);
+}
+function isActiveGroup(group) { return ACTIVE_STATUSES.has(String(group?.status || '')); }
 
 function groupKey(groupId) { return `${GROUP_PREFIX}${groupId}`; }
 
@@ -9,6 +16,20 @@ function persistenceFingerprint(group = {}) {
   // Keep this limited to durable state. Runtime-only object identity or key
   // ordering must not turn an unchanged lifecycle binding into a D1 write.
   return JSON.stringify(group);
+}
+
+function reconciledTerminal(leg) {
+  return leg?.status === 'CLOSED' && leg.lastBrokerStatus === 'CLOSURE_RECONCILED'
+    && Boolean(leg.brokerPositionId) && Number(leg.lots) === 0;
+}
+
+function preservesReconciledTerminal(before, after) {
+  return reconciledTerminal(after)
+    && String(before.brokerPositionId) === String(after.brokerPositionId)
+    && before.lastBrokerObservedAt === after.lastBrokerObservedAt
+    && before.closedAt === after.closedAt
+    && before.lastBrokerSourceVersion === after.lastBrokerSourceVersion
+    && JSON.stringify(before.brokerDealIds || []) === JSON.stringify(after.brokerDealIds || []);
 }
 
 function actionTypeOf(execution = {}) {
@@ -96,7 +117,7 @@ function executionPatch(currentLeg = {}, execution = {}, nowMs = Date.now()) {
 }
 
 export class TradeStateStore {
-  constructor(storage, { persistence = null, workspaceId = null } = {}) {
+  constructor(storage, { persistence = null, workspaceId = null, activeIndexEnabled = false } = {}) {
     if (!storage?.get || !storage?.put || !storage?.list) throw new TypeError('durable storage interface is required');
     if (persistence && (!persistence?.saveGroup || !persistence?.loadActive || !persistence?.loadGroup)) {
       throw new TypeError('trade state persistence interface is invalid');
@@ -106,12 +127,42 @@ export class TradeStateStore {
     this.workspaceId = workspaceId == null ? null : String(workspaceId);
     this.hydrated = false;
     this.persistedFingerprints = new Map();
+    this.activeIndexEnabled = activeIndexEnabled === true;
+    this.activeIndex = activeIndexFor(storage);
+  }
+
+  async putLocalGroup(key, value) {
+    const index = this.activeIndex;
+    // In-flight writes invalidate snapshots; overlapping writes conservatively
+    // discard the index. No additional durable keys or storage writes.
+    if (index.writing) index.keys = null;
+    index.writing++;
+    index.generation++;
+    try {
+      await this.storage.put(key, value);
+      if (index.keys) {
+        if (isActiveGroup(value)) index.keys.add(key);
+        else index.keys.delete(key);
+      }
+    } catch (error) {
+      index.keys = null;
+      throw error;
+    } finally {
+      index.writing--;
+      index.generation++;
+    }
   }
 
   async hydrateActive() {
     if (this.hydrated || !this.persistence || !this.workspaceId) return;
     const groups = await this.persistence.loadActive(this.workspaceId);
-    for (const group of groups || []) await this.storage.put(groupKey(group.id), group);
+    for (const group of groups || []) {
+      const key = groupKey(group.id);
+      const local = await this.storage.get(key);
+      if (!local || persistenceFingerprint(local) !== persistenceFingerprint(group)) {
+        await this.putLocalGroup(key, group);
+      }
+    }
     this.hydrated = true;
   }
 
@@ -121,11 +172,11 @@ export class TradeStateStore {
     if (!this.persistence || !this.workspaceId) return null;
     const recovered = await this.persistence.loadGroup(this.workspaceId, groupId);
     if (!recovered) return null;
-    await this.storage.put(groupKey(groupId), recovered);
+    await this.putLocalGroup(groupKey(groupId), recovered);
     return recovered;
   }
 
-  async putGroup(group) {
+  async putGroup(group, { expectedVersion = null, onlineRepair = null } = {}) {
     if (!group?.id) throw new TypeError('group id is required');
     if (this.workspaceId && group?.workspaceId && String(group.workspaceId) !== this.workspaceId) {
       throw new Error('trade state store workspace mismatch');
@@ -135,19 +186,71 @@ export class TradeStateStore {
       sourceEventIds: [...new Set((group.sourceEventIds || []).map(String))],
       legs: Array.isArray(group.legs) ? group.legs.map((leg) => ({ ...leg })) : [],
     };
+    const key = groupKey(group.id);
+    const local = await this.storage.get(key);
+    // A caller may have loaded a group before an exact broker closure was
+    // reconciled. Reject that stale whole-group snapshot rather than resurrect
+    // a terminal leg. Normal unreconciled groups retain existing semantics.
+    for (const previous of local?.legs || []) {
+      if (!reconciledTerminal(previous)) continue;
+      const incoming = value.legs.find(leg => String(leg.legId) === String(previous.legId));
+      if (!preservesReconciledTerminal(previous, incoming)) {
+        throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
+      }
+    }
     const fingerprint = persistenceFingerprint(value);
-    if (this.persistence && this.persistedFingerprints.get(String(value.id)) !== fingerprint) {
-      await this.persistence.saveGroup(value);
+    if (this.persistence && (expectedVersion !== null || this.persistedFingerprints.get(String(value.id)) !== fingerprint)) {
+      try {
+        await this.persistence.saveGroup(value, { expectedVersion, onlineRepair });
+      } catch (error) {
+        // If a prior DB commit survived but its DO cache update did not, a
+        // terminal/version conflict is a signal to recover authoritative state,
+        // not to keep retrying the stale in-memory snapshot.
+        if (this.workspaceId && ['RECONCILED_TERMINAL_LEG_CONFLICT','TRADE_STATE_REPAIR_VERSION_CONFLICT'].includes(error?.message)) {
+          this.persistedFingerprints.delete(String(value.id));
+          const current = await this.persistence.loadGroup(this.workspaceId,value.id);
+          if (current) await this.putLocalGroup(key,current);
+        }
+        throw error;
+      }
       this.persistedFingerprints.set(String(value.id), fingerprint);
     }
-    await this.storage.put(groupKey(group.id), value);
+    if (!local || persistenceFingerprint(local) !== fingerprint) {
+      await this.putLocalGroup(key, value);
+    }
     return value;
   }
 
   async listActive() {
     await this.hydrateActive();
+    const index = this.activeIndex;
+    if (this.activeIndexEnabled && index.keys && !index.writing) {
+      const generation = index.generation;
+      const keys = [...index.keys].sort();
+      const groups = [];
+      for (let offset = 0; offset < keys.length; offset += 100) {
+        const chunk = keys.slice(offset, offset + 100);
+        // Real DO storage supports a bounded multi-key get. Keep compatibility
+        // with storage adapters that only implement single-key get.
+        const rows = await this.storage.get(chunk);
+        if (rows instanceof Map) {
+          groups.push(...chunk.map(key => rows.get(key)));
+        } else {
+          groups.push(...await Promise.all(chunk.map(key => this.storage.get(key))));
+        }
+      }
+      if (generation === index.generation && !index.writing && groups.every(isActiveGroup)) {
+        return groups;
+      }
+      index.keys = null;
+    }
+    const generation = index.generation;
     const rows = await this.storage.list({ prefix: GROUP_PREFIX });
-    return [...rows.values()].filter((group) => ACTIVE_STATUSES.has(String(group?.status || '')));
+    const active = [...rows.entries()].filter(([, group]) => isActiveGroup(group));
+    if (this.activeIndexEnabled && !index.writing && generation === index.generation) {
+      index.keys = new Set(active.map(([key]) => key));
+    }
+    return active.map(([, group]) => group);
   }
 
   async appendSourceEvent(groupId, externalEventId, nowMs = Date.now()) {
@@ -164,6 +267,14 @@ export class TradeStateStore {
     const index = (group.legs || []).findIndex((leg) => String(leg.legId) === String(legId));
     if (index < 0) throw new Error('position group leg not found');
     const currentLeg = group.legs[index];
+    // A late management result cannot reopen a proven terminal position.
+    // An attempted new OPEN against its historical leg ID is a conflict,
+    // not a successful binding of a new broker operation.
+    if (reconciledTerminal(currentLeg)) {
+      if (['MODIFY_POSITION','CLOSE_PARTIAL','CLOSE_POSITION'].includes(actionTypeOf(execution))
+        && (execution.brokerPositionId == null || String(execution.brokerPositionId) === String(currentLeg.brokerPositionId))) return group;
+      throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
+    }
     const status = executionStatus(currentLeg, execution);
     const lots = nextLegLots(currentLeg, execution);
     const patch = executionPatch(currentLeg, execution, nowMs);
@@ -193,6 +304,87 @@ export class TradeStateStore {
     group.status = aggregateGroupStatus(group.legs, group.status);
     group.updatedAt = Number(nowMs);
     return this.putGroup(group);
+  }
+
+  // State-only repair primitive. The caller must freshly authenticate the
+  // broker account/environment and independently preserve any downstream
+  // management obligations. This method never invokes a broker executor.
+  async reconcileConfirmedBrokerClosure(groupId, legId, {
+    tradeAccountId, brokerPositionId, observedAt, snapshot, allowPartial = false, useAuthoritativeState = false, online = false,
+  } = {}) {
+    // Maintenance repair reads the current authority rather than a stale DO
+    // cache. Normal state callers retain the existing local recovery path.
+    const versioned = useAuthoritativeState && typeof this.persistence?.loadGroupForRepair === 'function'
+      ? await this.persistence.loadGroupForRepair(this.workspaceId,groupId) : null;
+    const group = versioned?.group ?? (useAuthoritativeState
+      ? await this.persistence?.loadGroup(this.workspaceId, groupId)
+      : await this.getGroup(groupId));
+    if (useAuthoritativeState && typeof this.persistence?.loadGroupForRepair === 'function' && !versioned?.version) {
+      return { outcome:'STALE', group:group || null };
+    }
+    if (!group) return { outcome: 'NOT_FOUND', group: null };
+    if (!this.workspaceId || String(group.workspaceId) !== this.workspaceId
+      || !tradeAccountId || String(group.tradeAccountId) !== String(tradeAccountId)
+      || !brokerPositionId || String(snapshot?.positionId) !== String(brokerPositionId)) {
+      return { outcome: 'MISMATCH', group };
+    }
+    const matching = (group.legs || []).filter(leg => String(leg.brokerPositionId ?? '') === String(brokerPositionId));
+    if (matching.length !== 1 || String(matching[0].legId) !== String(legId)) return { outcome: 'MISMATCH', group };
+    const leg = matching[0];
+    const initial = snapshot?.initialLots;
+    const closed = snapshot?.closedLots;
+    const deals = snapshot?.deals;
+    const tolerance = 1e-8;
+    if (online && (!versioned?.version || allowPartial)) return { outcome:'BLOCKED',group };
+    const full = snapshot?.isOpen === false && Math.abs(initial - closed) <= tolerance;
+    const partial = allowPartial === true && snapshot?.isOpen === true && initial - closed > tolerance;
+    if (typeof observedAt !== 'number' || !Number.isFinite(observedAt) || observedAt <= 0
+      || (!full && !partial) || typeof initial !== 'number' || typeof closed !== 'number'
+      || !Number.isFinite(initial) || !Number.isFinite(closed) || initial <= 0 || closed <= 0
+      || !Array.isArray(deals) || !deals.length || deals.length > 100
+      || deals.some(deal => !String(deal?.dealId ?? '').trim()
+        || String(deal?.positionId ?? '') !== String(brokerPositionId)
+        || typeof deal?.lots !== 'number' || !Number.isFinite(deal.lots) || deal.lots <= 0)) {
+      return { outcome: 'UNRESOLVED', group };
+    }
+    const dealIds = deals.map(deal => String(deal.dealId).trim()).sort();
+    if (new Set(dealIds).size !== dealIds.length
+      || Math.abs(deals.reduce((sum, deal) => sum + deal.lots, 0) - closed) > tolerance) {
+      return { outcome: 'UNRESOLVED', group };
+    }
+    if (leg.status === 'CLOSED') return { outcome: full ? 'UNCHANGED' : 'MISMATCH', group };
+    if (leg.status !== 'OPEN') return { outcome: 'MISMATCH', group };
+    const prior = Number(leg.lastBrokerObservedAt);
+    if ((Number.isFinite(prior) && observedAt <= prior)
+      || (Number.isFinite(Number(group.updatedAt)) && observedAt < Number(group.updatedAt))) {
+      return { outcome: 'STALE', group };
+    }
+    const currentLots = Number(leg.lots);
+    const remaining = full ? 0 : Number((initial - closed).toFixed(12));
+    if (!Number.isFinite(currentLots) || currentLots <= 0 || currentLots > initial + tolerance
+      || remaining > currentLots + tolerance) {
+      return { outcome: 'UNRESOLVED', group };
+    }
+    if (partial && Math.abs(currentLots - remaining) <= tolerance) return { outcome: 'UNCHANGED', group };
+    const next = { ...group,
+      legs: group.legs.map(current => current === leg ? {
+        ...current, status: full ? 'CLOSED' : 'OPEN', lots: remaining,
+        ...(full ? { closedAt: observedAt } : {}),
+        lastBrokerObservedAt: observedAt, lastBrokerStatus: full ? 'CLOSURE_RECONCILED' : 'PARTIAL_CLOSURE_RECONCILED',
+        lastBrokerSourceVersion: full ? 'FULL_BROKER_CLOSE_EVIDENCE' : 'CUMULATIVE_BROKER_CLOSE_EVIDENCE',
+        lastBrokerSnapshotFingerprint: null,
+        brokerDealIds: [...new Set([...(current.brokerDealIds || []).map(String), ...dealIds])],
+      } : current),
+      updatedAt: observedAt,
+    };
+    next.status = aggregateGroupStatus(next.legs, group.status);
+    try {
+      return { outcome: 'APPLIED', group: await this.putGroup(next, { expectedVersion: versioned?.version ?? null, onlineRepair: online ? {legId,brokerPositionId,snapshot} : null }) };
+    } catch (error) {
+      if (error?.message === 'TRADE_STATE_REPAIR_VERSION_CONFLICT') return { outcome:'STALE',group };
+      if (error?.message === 'ONLINE_CLOSURE_NOT_ELIGIBLE') return { outcome:'BLOCKED',group };
+      throw error;
+    }
   }
 
   async reconcilePendingOrderSnapshot(groupId, logicalLegId, {
@@ -434,6 +626,7 @@ export class TradeStateStore {
       throw new TypeError('valid broker observation is required');
     }
     const current = group.legs[index];
+    if (reconciledTerminal(current)) return { outcome: 'UNCHANGED', group };
     const priorObservedAt = Number(current.lastBrokerObservedAt);
     if (Number.isFinite(priorObservedAt) && observedAt < priorObservedAt) {
       return { outcome: 'STALE', group };
@@ -472,7 +665,7 @@ export class TradeStateStore {
         ...(Object.hasOwn(observation, 'takeProfit') ? { takeProfit: nextLeg.takeProfit } : {}),
       });
       if (result?.outcome === 'STALE') return { outcome: 'STALE', group };
-      await this.storage.put(groupKey(group.id), group);
+      await this.putLocalGroup(groupKey(group.id), group);
       return { outcome: 'APPLIED', group };
     }
     return { outcome: 'APPLIED', group: await this.putGroup(group) };

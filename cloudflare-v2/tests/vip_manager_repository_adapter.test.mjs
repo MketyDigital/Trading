@@ -38,3 +38,19 @@ test('VIP cron lifecycle uses workspace-scoped repository methods', async () => 
   assert.equal(observed[0][1], 'workspace-a');
   assert.equal(observed.filter(([kind]) => kind === 'expiring').length, 2);
 });
+
+test('VIP expiry does not mark a membership expired or announce removal when Telegram rejects it', async () => {
+  for(const rejected of ['banChatMember','unbanChatMember']){
+    let writes=0;
+    const {manager,calls}=fixture({
+      async listExpired(){return[{id:'m1',workspace_id:'workspace-a',telegram_id:73,status:'active',expires_at:'2020-01-01T00:00:00Z'}];},
+      async listExpiring(){return[];},
+      async upsertMembership(){writes++;},
+    });
+    manager.telegramPost=async(method,payload)=>{calls.push({method,payload});return{ok:method!==rejected};};
+    await manager.processSubscriptionLifecycleCron();
+    assert.equal(writes,0);
+    assert.equal(calls.some(x=>x.method==='sendMessage'),false);
+    if(rejected==='banChatMember')assert.equal(calls.some(x=>x.method==='unbanChatMember'),false);
+  }
+});

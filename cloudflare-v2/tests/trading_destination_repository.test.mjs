@@ -11,3 +11,17 @@ test('missing destination updates and deletes do not append phantom events',asyn
 test('shared destination connection partial update preserves credentials and journals through the active authority',async()=>{const s=setup();const connection=await s.repo.createConnection('ws',{providerType:'telegram_bot_api',displayName:'Old'},'encrypted-token');const updated=await s.repo.updateConnection('ws',connection.id,{displayName:'Renamed'});assert.equal(updated.display_name,'Renamed');assert.equal(updated.credential_ciphertext,'encrypted-token');assert.equal(updated.is_active,true);assert.equal(s.sqlite.prepare(`SELECT COUNT(*) n FROM trading_replication_journal`).get().n,2);s.sqlite.close();});
 
 test('destination removal commits its delete event before the cascading row deletion',async()=>{const s=setup();const destination=await s.repo.createDestination('ws',{destinationType:'audit_only',displayName:'Audit',destinationRef:null});assert.equal(await s.repo.removeDestination('ws',destination.id),true);assert.equal(s.sqlite.prepare(`SELECT COUNT(*) n FROM trading_destinations`).get().n,0);const journal=s.sqlite.prepare(`SELECT operation,entity_type FROM trading_replication_journal ORDER BY sequence`).all().map(x=>({...x}));assert.deepEqual(journal,[{operation:'upsert',entity_type:'trading_destinations'},{operation:'delete',entity_type:'trading_destinations'}]);s.sqlite.close();});
+
+test('targeted destination reads preserve tenant, active status and type restrictions',async()=>{const s=setup();const a=await s.repo.createDestination('ws',{destinationType:'telegram',displayName:'A',destinationRef:'-1'});const b=await s.repo.createDestination('ws',{destinationType:'telegram',displayName:'B',destinationRef:'-2'});await s.repo.setDestinationEnabled('ws',a.id,true);assert.deepEqual((await s.repo.listDestinationsByIds('ws',[a.id,b.id,a.id],{activeOnly:true})).map(x=>x.id),[a.id]);assert.deepEqual(await s.repo.listDestinationsByIds('ws',[a.id],{destinationType:'broker_account'}),[]);assert.deepEqual(await s.repo.listDestinationsByIds('foreign',[a.id]),[]);assert.deepEqual(await s.repo.listTemplatesByIds('ws',[]),[]);assert.deepEqual(await s.repo.listConnectionsByIds('ws',[]),[]);s.sqlite.close();});
+
+test('PostgreSQL targeted destination reads retain authority verification and exact parameter bindings', async () => {
+  const calls=[];
+  const postgresDatabase={async query(sql,params=[]){calls.push({sql,params});if(sql.includes('authority_control'))return{rows:[{activeAuthority:'postgres',authorityEpoch:2,writesFenced:false}]};return{rows:[]};}};
+  const repo=createTradingDestinationRepository({authority:{kind:'postgres',authorityEpoch:2},postgresDatabase});
+  await repo.listDestinationsByIds('ws',['a','b','a'],{activeOnly:true,destinationType:'broker_account'});
+  assert.equal(calls.length,2);
+  assert.match(calls[1].sql,/workspace_id=\$1 AND id IN \(\$2,\$3\) AND is_active=TRUE AND destination_type=\$4/);
+  assert.deepEqual(calls[1].params,['ws','a','b','broker_account']);
+  await repo.listConnectionsByIds('ws',[]);
+  assert.equal(calls.length,2);
+});

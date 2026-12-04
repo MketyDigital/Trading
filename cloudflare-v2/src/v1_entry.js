@@ -379,6 +379,11 @@ export function createTradingV1Entrypoint({
       return runtime(batch, env, { ctx });
     },
     async scheduled(event, env, ctx) {
+      const brokerRepairMaintenance = env.BROKER_ACTIVITY_RECONCILIATION_MODE === 'maintenance';
+      if (brokerRepairMaintenance && (!persistenceRuntimeFactory || !persistenceRuntimeEnabled(env)
+        || env.BROKER_ACTIVITY_RECONCILIATION_DRAINED !== 'true')) {
+        return { skipped: true, reason: 'MAINTENANCE_RECONCILIATION_NOT_READY' };
+      }
       if (persistenceRuntimeFactory && persistenceRuntimeEnabled(env)) {
         const runMtprotoRecovery = event?.cron === MTPROTO_RECOVERY_CRON;
         const runVipLifecycle = event?.cron === LEGACY_VIP_LIFECYCLE_CRON;
@@ -392,9 +397,15 @@ export function createTradingV1Entrypoint({
             replicationRuntime = await replicationRuntimeFactory(env, { postgresDatabase: runtime.postgresDatabase || null });
             replication = await replicationRuntime.run();
           }
+          if (brokerRepairMaintenance) {
+            if (!runMtprotoRecovery) return { replication, skipped: true, reason: 'BROKER_REPAIR_MAINTENANCE' };
+            const repair = configuredBrokerTpProtectionRuntime || brokerTpProtectionRuntime;
+            const result = await repair(env, { ctx, persistenceRuntime: runtime });
+            return { replication, brokerTpProtection: result, skippedOtherScheduledWork: true };
+          }
           let vipLifecycle;
           if (runVipLifecycle) {
-            const workspaces = await runtime.legacyWorkspaces.listBotEnabled();
+            const workspaces = await runtime.legacyWorkspaces.listBotEnabled({ vipOnly: true });
             let processed = 0;
             for (const workspace of workspaces) {
               if (!workspace.tg_bot_token || !workspace.tg_vip_chat_id) continue;
