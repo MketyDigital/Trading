@@ -216,7 +216,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     return rows.length > 0;
   }
 
-  async function listBrokerTpProtectionCandidates({ pageSize = 50, pageSeed = 0, observationDueBefore = null } = {}) {
+  async function listBrokerTpProtectionCandidates({ pageSize = 50, pageSeed = 0, observationDueBefore = null, repairMode = false } = {}) {
     const limit = Math.max(1, Math.min(500, Math.trunc(Number(pageSize)) || 50));
     // `pageSeed` remains part of the call contract for compatibility with
     // older runtimes, but due ordering is now the durable fairness mechanism.
@@ -232,18 +232,33 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
     // still null and later completion legs already have targets. The previous
     // TP-only eligibility rule silently skipped exactly that broker position.
     const eligiblePositionPredicate = '1=1';
-    const duePredicate = observationDueBefore
+    const duePredicate = observationDueBefore && !repairMode
       ? `(l.last_broker_observed_at IS NULL OR l.last_broker_observed_at < ${authority.kind === 'd1' ? '?' : '$1'}) AND`
       : '';
-    const dueValues = observationDueBefore ? [String(observationDueBefore)] : [];
+    const dueValues = observationDueBefore && !repairMode ? [String(observationDueBefore)] : [];
     const limitParam = authority.kind === 'd1' ? '?' : `$${dueValues.length + 1}`;
+    // Maintenance scans rotate bounded pages even if the first page contains
+    // unresolved or follower-linked records that must not be mutated.
+    let offset = 0;
+    if (repairMode) {
+      const countSql = `SELECT COUNT(*) AS total FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id
+        WHERE l.status='OPEN' AND g.status='OPEN' AND l.broker_position_id IS NOT NULL`;
+      const countRow = authority.kind === 'd1' ? await authority.binding.prepare(countSql).first()
+        : (await postgresDatabase.query(countSql)).rows?.[0];
+      const pages = Math.max(1, Math.ceil(Number(countRow?.total || 0) / limit));
+      offset = (Math.max(0, Math.trunc(Number(pageSeed) || 0)) % pages) * limit;
+    }
+    const repairOffset = repairMode ? (authority.kind === 'd1' ? ' OFFSET ?' : ' OFFSET $2') : '';
+    const orderBy = repairMode ? 'l.created_at ASC, l.id ASC'
+      : 'CASE WHEN l.last_broker_observed_at IS NULL THEN 0 ELSE 1 END, l.last_broker_observed_at ASC, l.created_at ASC, l.id ASC';
+    const queryValues = [...dueValues, limit, ...(repairMode ? [offset] : [])];
     const rowsSql = `SELECT l.workspace_id, l.position_group_id, l.runtime_leg_id, l.target_index, l.logical_target_index, l.lots, l.executed_lots, l.broker_position_id, l.stop_loss, l.take_profit, l.last_broker_observed_at, l.last_broker_status, l.last_broker_source_version, l.last_broker_snapshot_fingerprint, l.created_at,
       g.runtime_group_id, g.trade_account_id, g.source_event_id, g.source_instance_id, g.source_event_ids, g.thread_id, g.canonical_symbol, g.side, g.order_type, g.entry, g.stop_loss AS group_stop_loss, g.status AS group_status, g.created_at AS group_created_at, g.updated_at AS group_updated_at
       FROM ${schema}position_legs l JOIN ${schema}position_groups g ON g.id=l.position_group_id WHERE ${duePredicate} l.status='OPEN' AND g.status='OPEN' AND l.broker_position_id IS NOT NULL AND ${eligiblePositionPredicate}
-      ORDER BY CASE WHEN l.last_broker_observed_at IS NULL THEN 0 ELSE 1 END, l.last_broker_observed_at ASC, l.created_at ASC, l.id ASC LIMIT ${limitParam}`;
+      ORDER BY ${orderBy} LIMIT ${limitParam}${repairOffset}`;
     let rows;
-    if (authority.kind === 'd1') rows = (await authority.binding.prepare(rowsSql).bind(...dueValues, limit).all()).results || [];
-    else rows = (await postgresDatabase.query(rowsSql, [...dueValues, limit])).rows || [];
+    if (authority.kind === 'd1') rows = (await authority.binding.prepare(rowsSql).bind(...queryValues).all()).results || [];
+    else rows = (await postgresDatabase.query(rowsSql, queryValues)).rows || [];
     return rows.map(row => toCandidate({ ...row, position_groups: {
       runtime_group_id: row.runtime_group_id, trade_account_id: row.trade_account_id, source_event_id: row.source_event_id,
       source_instance_id: row.source_instance_id, source_event_ids: row.source_event_ids, thread_id: row.thread_id,
