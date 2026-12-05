@@ -13,8 +13,14 @@ jobs:
     timeout-minutes: 4
     env:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_VPC_TOKEN }}
     steps:
+      - name: Require dedicated VPC repository secret
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo 'CLOUDFLARE_VPC_TOKEN is missing'; exit 1; }
+          echo 'Dedicated VPC secret is configured (value not disclosed).'
       - name: Reproduce mksaas curl request exactly
         shell: bash
         run: |
