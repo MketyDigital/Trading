@@ -89,3 +89,11 @@ test('classify provider errors without exposing raw text; retry only explicit ro
  await assert.rejects(createWhenRoutable({create:async()=>{throw Error('nonretryable');},assertAbsent:async()=>{throw Error('must not retry');},pause:async()=>{}}),/nonretryable/);
  await assert.rejects(createWhenRoutable({create:async()=>{throw transient;},assertAbsent:async()=>{throw Error('resource appeared');},pause:async()=>{}}),/resource appeared/);
 });
+
+import {assertProxyOrigin,PROXY_NAME,PROXY_HOSTNAME} from './trading_replica_vpc_proxy.mjs';
+test('dedicated proxy rejects elevated credentials and unexpected database/port',()=>{
+ const good={host:'private-db',port:5432,user:'trading_replica_vpc',database:'mkety',password:'a'.repeat(64)};
+ assert.doesNotThrow(()=>assertProxyOrigin(good));
+ for(const patch of [{user:'postgres'},{database:'other'},{port:6432},{host:'a;evil'},{password:'wrong'}])assert.throws(()=>assertProxyOrigin({...good,...patch}));
+ assert.equal(PROXY_NAME,'mkety-trading-replica-pgbouncer-vpc');assert.equal(PROXY_HOSTNAME,'trading-db-runtime.mkety.com');
+});
