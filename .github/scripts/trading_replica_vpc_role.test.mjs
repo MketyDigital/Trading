@@ -50,7 +50,7 @@ test('disposable PostgreSQL: fail closed on inherited access, verify role login 
  }finally{await admin.end();}
 });
 
-import {inspectPrivateOrigin,privateIpv4} from '../../ops/trading-replica-vpc/private-origin.mjs';
+import {inspectPrivateOrigin,privateIpv4,resolvePrivateOrigin} from '../../ops/trading-replica-vpc/private-origin.mjs';
 test('private origin proof accepts only verified TLS, exact DB, port and private IPv4 including mapped addresses',()=>{
  const row={database:'mkety',ssl:true,port:5432,ip:'172.19.0.5'};
  assert.deepEqual(inspectPrivateOrigin(row),{ok:true,ip:row.ip,checks:{database:true,tls:true,port:true,privateIpv4:true}});
@@ -58,4 +58,13 @@ test('private origin proof accepts only verified TLS, exact DB, port and private
  for(const ip of ['127.0.0.1','169.254.1.1','100.64.0.1','172.32.0.1','8.8.8.8','::ffff:8.8.8.8','::1','fd00::1','10.0.0.999',null])assert.equal(privateIpv4(ip),null);
  for(const patch of [{ssl:false},{ssl:'true'},{database:'other'},{port:6432},{ip:'8.8.8.8'}])assert.equal(inspectPrivateOrigin({...row,...patch}).ok,false);
  assert.equal(inspectPrivateOrigin(null).ok,false);
+});
+
+test('private DNS resolution pins one IPv4 and rejects public, mixed, empty and ambiguous origins',async()=>{
+ const record=(address,family=4)=>({address,family});
+ const resolve=rows=>resolvePrivateOrigin('internal-db',async(host,options)=>{assert.equal(host,'internal-db');assert.equal(options.family,4);assert.equal(options.all,true);return rows;});
+ assert.equal(await resolve([record('10.11.0.2'),record('10.11.0.2')]),'10.11.0.2');
+ assert.equal(await resolvePrivateOrigin('192.168.2.4',async()=>{throw Error('unexpected DNS');}),'192.168.2.4');
+ for(const rows of [[],[record('8.8.8.8')],[record('10.0.0.1'),record('8.8.8.8')],[record('10.0.0.1'),record('10.0.0.2')],[record('fd00::1',6)]])await assert.rejects(resolve(rows));
+ await assert.rejects(resolvePrivateOrigin('8.8.8.8',async()=>[]));
 });

@@ -21,3 +21,19 @@ export function inspectPrivateOrigin(row){
  const checks={database:row?.database==='mkety',tls:row?.ssl===true,port:row?.port===5432||row?.port==='5432',privateIpv4:ip!==null};
  return {ok:Object.values(checks).every(Boolean),ip,checks};
 }
+
+// Resolve the Coolify-provided private database hostname exactly once. Refuse
+// public, ambiguous or missing IPv4 rather than silently choosing a target.
+export async function resolvePrivateOrigin(hostname,lookup){
+ if(typeof hostname!=='string'||!hostname||typeof lookup!=='function')throw Error('private DNS input invalid');
+ if(isIP(hostname)){
+  const ip=privateIpv4(hostname);
+  if(!ip)throw Error('private IPv4 required');
+  return ip;
+ }
+ const rows=await lookup(hostname,{family:4,all:true,verbatim:true});
+ if(!Array.isArray(rows)||!rows.length||rows.some(r=>r?.family!==4||!privateIpv4(r.address)))throw Error('private DNS resolution failed');
+ const candidates=[...new Set(rows.map(r=>privateIpv4(r.address)))];
+ if(candidates.length!==1)throw Error('private DNS result ambiguous');
+ return candidates[0];
+}

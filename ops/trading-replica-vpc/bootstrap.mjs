@@ -1,6 +1,7 @@
 import {readFile} from 'node:fs/promises';
 import {X509Certificate} from 'node:crypto';
-import {inspectPrivateOrigin} from './private-origin.mjs';
+import {inspectPrivateOrigin,resolvePrivateOrigin} from './private-origin.mjs';
+import {lookup} from 'node:dns/promises';
 import {Client} from 'pg';
 import {provisionReplicaRole} from './role.mjs';
 import {createServer} from 'node:http';
@@ -18,6 +19,11 @@ try{
  const cert=new X509Certificate(ca);
  if(!cert.ca||Date.parse(cert.validTo)<=Date.now()||/PRIVATE KEY/.test(ca))throw Error('trusted CA invalid');
  url.searchParams.set('sslmode','verify-ca');url.searchParams.set('sslrootcert','/etc/ssl/certs/coolify-ca.crt');url.searchParams.set('uselibpqcompat','true');
+ stage='private_dns';
+ const privateIp=await resolvePrivateOrigin(url.hostname,lookup);
+ // Pin the verified IPv4 so dual-stack DNS cannot select a different family.
+ // CA verification remains mandatory for the pinned connection.
+ url.hostname=privateIp;
  stage='client_config';
  client=new Client({connectionString:url.toString(),connectionTimeoutMillis:10000,query_timeout:30000});
  stage='connect';
@@ -26,8 +32,8 @@ try{
  const row=(await client.query("SELECT host(inet_server_addr()) AS ip,inet_server_port() AS port,current_database() AS database,(SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()) AS ssl")).rows[0];
  stage='private_origin_gate';
  const origin=inspectPrivateOrigin(row);
- originChecks=origin.checks;
- if(!origin.ok)throw Error('private TLS origin not verified');
+ originChecks={...origin.checks,resolvedPeer:origin.ip===privateIp};
+ if(!origin.ok||!originChecks.resolvedPeer)throw Error('private TLS origin not verified');
  stage='role_inventory';
  const inventory=(await client.query("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='trading_replica_vpc') AS existing")).rows[0];
  if(inventory?.existing!==false)throw Error('existing replica role or role inventory unavailable');
