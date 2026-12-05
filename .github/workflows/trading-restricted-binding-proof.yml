@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/trading-restricted-binding-proof.yml
       - .github/scripts/trading_restricted_binding_proof.mjs
+      - .github/scripts/trading_restricted_binding_gate*.mjs
 permissions:
   contents: read
 concurrency:
@@ -21,6 +22,7 @@ jobs:
         with:
           node-version: '22'
       - run: |
+          node --test .github/scripts/trading_restricted_binding_gate.test.mjs
           node --check .github/scripts/trading_restricted_binding_proof.mjs
           node --check .github/scripts/trading_replica_vpc_worker.mjs
   proof:
