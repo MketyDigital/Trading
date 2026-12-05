@@ -3,12 +3,14 @@ on:
   pull_request:
     paths:
       - ops/trading-replica-vpc/**
+      - ops/trading-replica-proxy/**
       - .github/scripts/trading_replica_vpc*
       - .github/workflows/trading-replica-vpc-candidate.yml
   push:
     branches: [main]
     paths:
       - ops/trading-replica-vpc/**
+      - ops/trading-replica-proxy/**
       - .github/scripts/trading_replica_vpc*
       - .github/workflows/trading-replica-vpc-candidate.yml
   workflow_dispatch:
@@ -51,6 +53,9 @@ jobs:
           node --check .github/scripts/trading_replica_vpc_candidate.mjs
           node --check .github/scripts/trading_replica_vpc_worker.mjs
           node --check ops/trading-replica-vpc/bootstrap.mjs
+          sh -n ops/trading-replica-proxy/entrypoint-prod.sh
+          sh -n ops/trading-replica-proxy/healthcheck.sh
+          sh -n ops/trading-replica-proxy/stage-upstream-ca.sh
   candidate:
     needs: verify
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.run_attempt == 1
