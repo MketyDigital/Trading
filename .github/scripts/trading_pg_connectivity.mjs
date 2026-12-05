@@ -34,14 +34,27 @@ if(tunnel.length===1&&/^[0-9a-f-]{36}$/i.test(tunnel[0].id||'')){
  report.tunnelRoute={...safe(c),matchingHost:matches.length,privateTcpRoute:matches.some(x=>/^tcp:\/\//i.test(x.service||''))};
 }
 if(coolifyUrl&&coolifyToken){
+ let stage='url',httpStatus=null;
  try{
- const base=new URL(coolifyUrl);
+ const base=new URL(coolifyUrl.trim());
  if(base.protocol!=='https:'||base.username||base.password||base.search||base.hash)throw Error('Invalid Coolify API URL');
  const api=base.toString().replace(/\/$/,'').replace(/\/api\/v1$/,'')+'/api/v1';
- const res=await fetch(api+'/databases/hgxwkiyxgbmb2i3pl57kmxc8',{headers:{Authorization:'Bearer '+coolifyToken,Accept:'application/json'},signal:AbortSignal.timeout(20000)});
- const payload=await res.json(),db=payload.database??payload.data??payload.result??payload;
- report.coolify={ok:res.ok,status:res.status,expectedResource:db.name==='mkety-postgres',databaseStatus:typeof db.status==='string'&&/^[a-zA-Z0-9: _-]{1,80}$/.test(db.status)?db.status:null,isPublic:typeof db.is_public==='boolean'?db.is_public:null};
- }catch{report.coolify={ok:false,status:0};}
+ stage='request';
+ // Never forward management credentials across a redirect.
+ const res=await fetch(api+'/databases/hgxwkiyxgbmb2i3pl57kmxc8',{redirect:'manual',headers:{Authorization:'Bearer '+coolifyToken.trim(),Accept:'application/json'},signal:AbortSignal.timeout(20000)});
+ httpStatus=res.status;
+ if(!res.ok){
+ report.coolify={ok:false,status:httpStatus,reason:httpStatus>=300&&httpStatus<400?'redirect':httpStatus===401?'unauthorized':httpStatus===403?'forbidden':'http_error'};
+ }else{
+ stage='response';
+ const payload=await res.json(),db=payload?.database??payload?.data??payload?.result??payload;
+ report.coolify={ok:db?.name==='mkety-postgres',status:httpStatus,expectedResource:db?.name==='mkety-postgres',databaseStatus:typeof db?.status==='string'&&/^[a-zA-Z0-9: _-]{1,80}$/.test(db.status)?db.status:null,isPublic:typeof db?.is_public==='boolean'?db.is_public:null};
+ }
+ }catch(error){
+ const code=String(error?.cause?.code||error?.code||'');
+ const reason=stage==='url'?'invalid_url':stage==='response'?'invalid_json_response':error?.name==='TimeoutError'||/TIMEOUT|ETIMEDOUT/.test(code)?'timeout':/ENOTFOUND|EAI_AGAIN/.test(code)?'dns':/CERT|SSL|TLS/.test(code)?'tls':code==='ECONNREFUSED'?'refused':code==='ECONNRESET'?'reset':'network_error';
+ report.coolify={ok:false,status:httpStatus,stage,reason};
+ }
 }else report.coolify={ok:false,reason:'credential_unavailable'};
 console.log('Private PostgreSQL connectivity metadata (no credentials, hosts or IDs): '+JSON.stringify(report));
 fs.writeFileSync('trading-pg-connectivity.json',JSON.stringify(report,null,2)+'\n');
