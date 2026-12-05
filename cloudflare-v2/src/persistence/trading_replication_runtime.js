@@ -61,6 +61,23 @@ async function saveCheckpoint(authority, postgresDatabase, { direction, authorit
 // messages, constraints, credentials, customer IDs or payloads.
 export function safeReplicationErrorCode(error) {
   const code = String(error?.code || '');
+  if (code === '08006') {
+    // Classify only fixed known causes. Never persist server message/detail,
+    // which may contain a hostname, role, connection string or credentials.
+    const cause = [error?.message,error?.detail,error?.cause?.message].map(x=>String(x||'')).join(' ').toLowerCase();
+    const reason = [
+      [/connection[_ -]refused|econnrefused/,'REFUSED'],
+      [/password authentication|authentication failed|no pg_hba|invalid password/,'AUTH'],
+      [/access denied|unauthorized|forbidden|\b403\b/,'ACCESS'],
+      [/certificate|\btls\b|\bssl\b|handshake/,'TLS'],
+      [/failed to acquire a connection from the pool|pool exhausted|too many connections/,'POOL'],
+      [/timed? ?out|timeout|etimedout/,'TIMEOUT'],
+      [/enotfound|eai_again|name resolution|could not resolve|could not translate host/,'DNS'],
+      [/connection terminated|server closed|connection reset|econnreset/,'LOST'],
+      [/unreachable|no route to host/,'UNREACHABLE'],
+    ].find(([pattern])=>pattern.test(cause))?.[1];
+    return reason?'PG_SQLSTATE_08006_'+reason:'PG_SQLSTATE_08006';
+  }
   if (/^[0-9A-Z]{5}$/.test(code)) return 'PG_SQLSTATE_' + code;
   if (['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND','EHOSTUNREACH','EPIPE'].includes(code)) return code;
   if (error?.name === 'ReplicationGapError') return 'REPLICATION_SEQUENCE_GAP';
