@@ -118,3 +118,10 @@ test('replication errors retain SQLSTATE and fixed categories without leaking ra
  assert.equal(safeReplicationErrorCode(new Error('Passive PostgreSQL replica could not update delivery state')),'REPLICATION_TARGET_ROW_MISSING');
  assert.equal(safeReplicationErrorCode({code:'customer-secret-123',message:'secret'}),'REPLICATION_APPLY_FAILED');
 });
+
+test('connection failure classifications use only fixed suffixes',()=>{
+ for(const [message,expected] of [['Server connection attempt failed: connection_refused private.host','REFUSED'],['SSL certificate invalid for private.host','TLS'],['Failed to acquire a connection from the pool','POOL'],['Authentication failed for private user','AUTH'],['server closed the connection unexpectedly','LOST']]){
+  assert.equal(safeReplicationErrorCode({code:'08006',message}),'PG_SQLSTATE_08006_'+expected);
+ }
+ assert.equal(safeReplicationErrorCode({code:'08006',message:'private unknown failure with secret'}),'PG_SQLSTATE_08006');
+});

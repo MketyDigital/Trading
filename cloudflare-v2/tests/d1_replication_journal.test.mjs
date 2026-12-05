@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { D1ReplicationJournal } from '../src/persistence/d1_replication_journal.js';
+import { compactReplicationPayloadJson, decodeReplicationPayloadJson, JOURNAL_CODEC } from '../src/persistence/replication_payload_codec.js';
 
 function makeD1() {
   const sqlite = new DatabaseSync(':memory:');
@@ -58,4 +59,30 @@ test('D1 replication journal validates direction, epoch, and required mutation i
   await assert.rejects(() => journal.append({ authorityEpoch: 0, direction: 'd1_to_postgres', idempotencyKey: 'x', entityType: 'x', entityId: 'x', operation: 'upsert', payload: {} }), /epoch/);
   await assert.rejects(() => journal.append({ authorityEpoch: 1, direction: 'unknown', idempotencyKey: 'x', entityType: 'x', entityId: 'x', operation: 'upsert', payload: {} }), /direction/);
   db.close();
+});
+
+test('lossless compressed outbox payloads preserve original bytes, duplicate semantics and ordered replay',async()=>{
+ const db=makeD1();
+ try{
+  const journal=new D1ReplicationJournal(db);
+  const input={authorityEpoch:4,direction:'d1_to_postgres',idempotencyKey:'large:1',entityType:'trade_state_group',entityId:'group',operation:'upsert',payload:{details:'αβ-'.repeat(3000),positions:Array.from({length:20},(_,i)=>({i,status:'CLOSED',symbol:'EURUSD',details:'repeated snapshot'}))}};
+  const first=await journal.append(input);
+  const original=first.payloadJson,compact=compactReplicationPayloadJson(original);
+  assert.ok(Buffer.byteLength(compact)<Buffer.byteLength(original)*0.8);
+  assert.equal(decodeReplicationPayloadJson(compact),original);
+  assert.equal(compactReplicationPayloadJson(compact),compact);
+  db.prepare('UPDATE trading_replication_journal SET payload_json=? WHERE direction=? AND authority_epoch=? AND sequence=? AND payload_json=?').bind(compact,input.direction,input.authorityEpoch,first.sequence,original).run();
+  const same=await journal.append(input);
+  assert.equal(same.inserted,false);assert.equal(same.sequence,first.sequence);assert.equal(same.payloadJson,original);
+  await assert.rejects(()=>journal.append({...input,payload:{different:true}}),/reused with a different mutation/);
+  const second=await journal.append({...input,idempotencyKey:'next',payload:{small:true}});
+  const replay=await journal.readAfter({direction:input.direction,authorityEpoch:input.authorityEpoch});
+  assert.deepEqual(replay.map(row=>row.sequence),[first.sequence,second.sequence]);assert.deepEqual(replay[0].payload,input.payload);
+  assert.equal(replay[0].payloadJson,original);assert.deepEqual(replay[1].payload,{small:true});
+  const broken=JSON.parse(compact);broken[2]='0'.repeat(64);
+  assert.throws(()=>decodeReplicationPayloadJson(JSON.stringify(broken)),/REPLICATION_PAYLOAD_CODEC_INVALID/);
+  assert.throws(()=>decodeReplicationPayloadJson(JSON.stringify([JOURNAL_CODEC,2_000_001,'0'.repeat(64),'AA=='])),/REPLICATION_PAYLOAD_CODEC_INVALID/);
+  assert.equal(compactReplicationPayloadJson('{"small":true}'),'{"small":true}');
+  await assert.rejects(()=>journal.append({...input,idempotencyKey:'collision',payload:[JOURNAL_CODEC,1,'x','y']}),/Reserved replication payload codec marker/);
+ }finally{db.close();}
 });

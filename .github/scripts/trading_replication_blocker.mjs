@@ -17,7 +17,7 @@ const sql="SELECT c.last_sequence AS source_sequence,COALESCE(p.last_sequence,0)
 let row=null;
 for(let i=0;i<7;i++){
  row=(await q(sql))[0];if(!row)throw Error('replication source sequence unavailable');
- if(Number(row.applied_sequence)>0||row.quarantine_error&&row.quarantine_error!=='REPLICATION_APPLY_FAILED')break;
+ if(Number(row.applied_sequence)>0||row.quarantine_error&&!['REPLICATION_APPLY_FAILED','PG_SQLSTATE_08006'].includes(row.quarantine_error))break;
  if(i<6)await new Promise(resolve=>setTimeout(resolve,15000));
 }
 console.log('Replication diagnostic (no IDs or payload): '+JSON.stringify(row));
