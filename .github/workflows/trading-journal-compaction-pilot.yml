@@ -1,5 +1,9 @@
 name: Trading Journal Compaction Pilot
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/trading-journal-compaction-pilot.yml']
+  workflow_dispatch:
   workflow_run:
     workflows: [Production Cloudflare Deploy]
     types: [completed]
@@ -11,11 +15,12 @@ concurrency:
 jobs:
   pilot:
     if: >-
-      github.event.workflow_run.conclusion == 'success' &&
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      contains(github.event.workflow_run.head_commit.message, '[journal-compaction-pilot]')
+      contains(github.event.workflow_run.head_commit.message, '[journal-compaction-pilot]'))
     runs-on: ubuntu-latest
     environment: staging
     timeout-minutes: 15
@@ -25,12 +30,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - name: Preview lossless compaction
+        env:
+          TRADING_JOURNAL_COMPACTION_MODE: preview
         run: node cloudflare-v2/scripts/trading_journal_compaction_pilot.mjs
       - name: Upload preview
         uses: actions/upload-artifact@v4
