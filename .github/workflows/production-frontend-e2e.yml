@@ -37,7 +37,8 @@ jobs:
           !contains(github.event.workflow_run.head_commit.message, 'feature/per-account-risk-sizing')
         )
       }}
-    runs-on: ubuntu-latest
+    # Playwright 1.55 Chromium supports Ubuntu 24.04, not ubuntu-latest (26.04).
+    runs-on: ubuntu-24.04
     environment: staging
     steps:
       - uses: actions/checkout@v4
