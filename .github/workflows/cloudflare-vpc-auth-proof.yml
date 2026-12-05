@@ -15,6 +15,21 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     steps:
+      - name: Reproduce mksaas curl request exactly
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          url="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/connectivity/directory/services"
+          status="$(curl --connect-timeout 5 --max-time 12 -sS -o "$tmp/body" -D "$tmp/headers" -w '%{http_code}' -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Accept: application/json' "$url")"
+          STATUS="$status" BODY="$tmp/body" HEADERS="$tmp/headers" node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const body=JSON.parse(fs.readFileSync(process.env.BODY,'utf8'));
+          const ray=fs.readFileSync(process.env.HEADERS,'utf8').match(/^cf-ray:\s*([a-z0-9-]+)\s*$/im)?.[1]??null;
+          console.log(JSON.stringify({name:'mksaas_curl_vpc_list',status:Number(process.env.STATUS),passed:body.success===true,codes:(body.errors??[]).map(x=>Number(x.code)).filter(Number.isSafeInteger),ray}));
+          NODE
       - name: Compare Cloudflare token identity and VPC GET authorization
         shell: bash
         run: |
