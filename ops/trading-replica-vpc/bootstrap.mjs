@@ -36,9 +36,10 @@ try{
  if(!origin.ok||!originChecks.resolvedPeer)throw Error('private TLS origin not verified');
  stage='role_inventory';
  const inventory=(await client.query("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='trading_replica_vpc') AS existing")).rows[0];
- if(inventory?.existing!==false)throw Error('existing replica role or role inventory unavailable');
+ const recoverExisting=process.env.TRADING_REPLICA_RECOVERY==='RECOVER_UNUSED_TRADING_ROLE_47527450510';
+ if(inventory?.existing!==recoverExisting)throw Error('existing replica role or role inventory unavailable');
  stage='role_provision';
- const proof=await provisionReplicaRole(client,{password:process.env.TRADING_REPLICA_PASSWORD,expectedDatabase:'mkety'});
+ const proof=await provisionReplicaRole(client,{password:process.env.TRADING_REPLICA_PASSWORD,expectedDatabase:'mkety',recoverExisting});
  // This transport record is read only by the protected runner; CA is a
  // public certificate, never a private key. The runner never prints it.
  console.log('TRADING_REPLICA_BOOTSTRAP_OK='+JSON.stringify({proof,ip:origin.ip,port:5432,ca}));
