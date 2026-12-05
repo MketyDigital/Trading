@@ -2,12 +2,13 @@ import fs from 'node:fs';
 import {randomBytes} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {resolve} from 'node:path';
+import {assertRestrictedBinding} from './trading_restricted_binding_gate.mjs';
 const {CLOUDFLARE_ACCOUNT_ID:account,CLOUDFLARE_API_TOKEN:token,GITHUB_RUN_ID:runId}=process.env;
 if(!/^[a-f0-9]{32}$/i.test(account||'')||!token||!/^\d+$/.test(runId||''))throw Error('protected inputs unavailable');
 const base='https://api.cloudflare.com/client/v4/accounts/'+account;
 const name='trading-restricted-binding-proof-'+runId;
 const temp=resolve('cloudflare-v2/.'+name);
-let attempted=false,stage='inventory';
+let attempted=false,stage='inventory',candidate=null;
 const report={ok:false,cleanup:'not_created',productionBindingChanged:false};
 async function api(path,method='GET'){
  const r=await fetch(base+path,{method,headers:{Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(30000)});
@@ -20,7 +21,8 @@ try{
  const candidates=list.filter(x=>x.name==='mkety-trading-replica-vpc');
  if(candidates.length!==1)throw Error('candidate absent or ambiguous');
  const hd=candidates[0];
- if(!/^[a-f0-9]{32}$/i.test(hd.id||'')||hd.origin?.database!=='mkety'||hd.origin?.user!=='trading_replica_vpc'||! /^[a-f0-9-]{36}$/i.test(hd.origin?.service_id??hd.origin?.vpc_service_id??'')||hd.caching?.disabled!==true)throw Error('candidate identity mismatch');
+ candidate=hd;
+ if(!/^[a-f0-9]{32}$/i.test(hd.id||'')||hd.origin?.database!=='mkety'||hd.origin?.user!=='trading_replica_vpc'||! /^[a-f0-9-]{36}$/i.test(hd.origin?.service_id??hd.origin?.vpc_service_id??'')||hd.origin?.access_client_id||hd.caching?.disabled!==true)throw Error('candidate identity mismatch');
  const sub=await api('/workers/subdomain');
  if(!/^[a-z0-9-]+$/.test(sub?.subdomain||''))throw Error('probe subdomain unavailable');
  const secret=randomBytes(32).toString('hex');
@@ -52,6 +54,10 @@ try{
 }catch(e){report.failure=/^Cloudflare [A-Z]+ HTTP \d+$/.test(e.message)?e.message:/^[a-zA-Z ]{1,80}$/.test(e.message)?e.message:'proof failed';report.stage=stage;}
 finally{
  if(attempted){try{await api('/workers/scripts/'+name,'DELETE');report.cleanup='deleted';}catch{report.cleanup='unconfirmed';}}
+ if(report.ok){
+  try{assertRestrictedBinding({resource:candidate,expectedId:report.hyperdriveId,proof:report});}
+  catch{report.ok=false;report.stage='final_gate';report.failure='restricted binding gate failed';}
+ }
  fs.rmSync(temp,{recursive:true,force:true});
  const {hyperdriveId,...safe}=report;
  console.log('Trading-owned restricted binding proof: '+JSON.stringify(safe));
