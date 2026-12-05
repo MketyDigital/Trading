@@ -49,3 +49,13 @@ test('disposable PostgreSQL: fail closed on inherited access, verify role login 
  }finally{await replica.end();}
  }finally{await admin.end();}
 });
+
+import {inspectPrivateOrigin,privateIpv4} from '../../ops/trading-replica-vpc/private-origin.mjs';
+test('private origin proof accepts only verified TLS, exact DB, port and private IPv4 including mapped addresses',()=>{
+ const row={database:'mkety',ssl:true,port:5432,ip:'172.19.0.5'};
+ assert.deepEqual(inspectPrivateOrigin(row),{ok:true,ip:row.ip,checks:{database:true,tls:true,port:true,privateIpv4:true}});
+ for(const ip of ['::ffff:172.19.0.5','::ffff:ac13:5'])assert.equal(inspectPrivateOrigin({...row,ip,port:'5432'}).ip,row.ip);
+ for(const ip of ['127.0.0.1','169.254.1.1','100.64.0.1','172.32.0.1','8.8.8.8','::ffff:8.8.8.8','::1','fd00::1','10.0.0.999',null])assert.equal(privateIpv4(ip),null);
+ for(const patch of [{ssl:false},{ssl:'true'},{database:'other'},{port:6432},{ip:'8.8.8.8'}])assert.equal(inspectPrivateOrigin({...row,...patch}).ok,false);
+ assert.equal(inspectPrivateOrigin(null).ok,false);
+});
