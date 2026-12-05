@@ -21,9 +21,10 @@ const token=randomBytes(32).toString('hex');
 console.log('::add-mask::'+token);
 const temp=resolve('cloudflare-v2/.trading-hd-proof-'+runId);
 fs.mkdirSync(temp,{mode:0o700});
+fs.copyFileSync('.github/scripts/trading_hyperdrive_comparison_worker.mjs',resolve(temp,'worker.mjs'));
 const configPath=resolve(temp,'wrangler.json');
 const secretPath=resolve(temp,'secrets.json');
-fs.writeFileSync(configPath,JSON.stringify({name,main:'../scripts/trading_hyperdrive_comparison_worker.mjs',compatibility_date:'2024-09-23',compatibility_flags:['nodejs_compat'],workers_dev:true,preview_urls:false,hyperdrive:[{binding:'LEGACY',id:legacy.id},{binding:'MODERN',id:modern.id}]}),{mode:0o600});
+fs.writeFileSync(configPath,JSON.stringify({name,main:'./worker.mjs',compatibility_date:'2024-09-23',compatibility_flags:['nodejs_compat'],workers_dev:true,preview_urls:false,hyperdrive:[{binding:'LEGACY',id:legacy.id},{binding:'MODERN',id:modern.id}]}),{mode:0o600});
 fs.writeFileSync(secretPath,JSON.stringify({PROBE_TOKEN:token}),{mode:0o600});
 let attempted=false,report={legacy:null,modern:null,cleanup:null};
 try{

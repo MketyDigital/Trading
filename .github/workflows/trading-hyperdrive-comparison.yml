@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/trading-hyperdrive-comparison.yml
       - .github/scripts/trading_hyperdrive_comparison.mjs
+      - .github/scripts/trading_hyperdrive_comparison_worker.mjs
 permissions:
   contents: read
 concurrency:
