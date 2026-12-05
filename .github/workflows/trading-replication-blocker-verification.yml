@@ -3,19 +3,21 @@ on:
   workflow_run:
     workflows: [Production Cloudflare Deploy]
     types: [completed]
+  push:
+    branches: [main]
+    paths: ['.github/workflows/trading-replication-blocker-verification.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   verify:
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      ((github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.full_name == github.repository &&
-       contains(github.event.workflow_run.head_commit.message, '[replication-storage-diagnostic]'))
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     environment: staging
     timeout-minutes: 4
