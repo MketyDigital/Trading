@@ -148,7 +148,7 @@ export async function createTradingReplicationRuntime(env = {}, {
     throw new Error('TRADING_PG Hyperdrive binding is required for passive replication');
   }
 
-  const postgresDatabase = suppliedPostgresDatabase || await createPostgresTradingDatabase(env.TRADING_PG, { ClientClass });
+  const postgresDatabase = suppliedPostgresDatabase || await createPostgresTradingDatabase(env.TRADING_PG, { ClientClass, lazy: authority.kind === 'd1' });
   const ownsPostgresDatabase = !suppliedPostgresDatabase;
   const sourceJournal = authority.kind === 'd1'
     ? new D1ReplicationJournal(env.DB)
