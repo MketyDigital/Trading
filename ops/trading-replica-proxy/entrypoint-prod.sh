@@ -7,11 +7,10 @@ for name in $required; do
   [ -n "$value" ] || { echo "Missing required runtime value: $name" >&2; exit 10; }
 done
 
-[ "$DB_NAME" = mkety ] && [ "$DB_USER" = trading_replica_vpc ] && [ "$DB_INTERNAL_PORT" = 5432 ] || exit 11
-case "$DB_PASSWORD" in *[!0-9a-f]*) exit 11;; esac
-[ "${#DB_PASSWORD}" -eq 64 ] || exit 11
-case "$DB_INTERNAL_HOST" in *[!0-9.]*) exit 11;; esac
-umask 077
+[ "$DB_USER" = trading_replica_vpc ] && [ "$DB_NAME" = mkety ] && [ "$DB_INTERNAL_PORT" = 5432 ] && [ "$DB_HOSTNAME" = trading-db-runtime.mkety.com ] || { echo 'Trading replica identity gate failed' >&2; exit 11; }
+case "$DB_INTERNAL_HOST" in ''|*[!a-zA-Z0-9.-]*) exit 12;; esac
+case "$DB_PASSWORD" in ''|*[!a-f0-9]*) exit 13;; esac
+[ "${#DB_PASSWORD}" = 64 ] || exit 13
 mkdir -p /run/mkety
 /stage-upstream-ca.sh /etc/mkety/coolify-ca.crt /run/mkety/coolify-ca.crt
 printf '%s' "$ORIGIN_CERT_B64" | base64 -d > /run/mkety/server.crt
@@ -32,10 +31,9 @@ auth_type = scram-sha-256
 auth_file = /run/mkety/userlist.txt
 pool_mode = transaction
 max_client_conn = 20
-default_pool_size = 5
-max_db_connections = 5
-max_user_connections = 5
+default_pool_size = 4
 reserve_pool_size = 0
+max_db_connections = 4
 server_tls_sslmode = verify-ca
 server_tls_ca_file = /run/mkety/coolify-ca.crt
 client_tls_sslmode = require
@@ -63,18 +61,15 @@ for i in $(seq 1 30); do
     ready=yes
     break
   fi
-  kill -0 "$pid" 2>/dev/null || { exit 31; }
+  kill -0 "$pid" 2>/dev/null || { cat /tmp/tls.txt >&2 || true; exit 31; }
   sleep 1
 done
-[ "$ready" = yes ] || { exit 32; }
+[ "$ready" = yes ] || { cat /tmp/tls.txt >&2 || true; exit 32; }
 grep -q 'Verify return code: 0 (ok)' /tmp/tls.txt
 echo MKETY_PGBOUNCER_V2_CLIENT_TLS_OK=true
 
 PGPASSWORD="$DB_PASSWORD" psql "host=$DB_HOSTNAME hostaddr=127.0.0.1 port=6432 dbname=$DB_NAME user=$DB_USER sslmode=verify-full sslrootcert=/run/mkety/origin-root.pem connect_timeout=10" -v ON_ERROR_STOP=1 -Atqc 'SELECT 1' | grep -qx 1
 echo MKETY_PGBOUNCER_V2_QUERY_OK=true
-ip="$(getent hosts "$(hostname)" | awk '{print $1}' | grep -E '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' | sort -u)"
-[ "$(printf '%s\n' "$ip" | wc -l)" -eq 1 ] && [ -n "$ip" ] || exit 33
-echo TRADING_PROXY_PRIVATE_IPV4="$ip"
 echo MKETY_PGBOUNCER_V2_READY=true
 
 wait "$pid"

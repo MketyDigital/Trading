@@ -53,15 +53,30 @@ jobs:
           node --check .github/scripts/trading_replica_vpc_candidate.mjs
           node --check .github/scripts/trading_replica_vpc_worker.mjs
           node --check ops/trading-replica-vpc/bootstrap.mjs
+  proxy-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check proxy and resolver scripts
+        run: |
           sh -n ops/trading-replica-proxy/entrypoint-prod.sh
           sh -n ops/trading-replica-proxy/healthcheck.sh
           sh -n ops/trading-replica-proxy/stage-upstream-ca.sh
+          node --check .github/scripts/trading_replica_vpc_proxy.mjs
+          node --check ops/trading-replica-proxy/resolver.mjs
+      - name: Build isolated proxy and resolver containers
+        run: |
+          docker build -f ops/trading-replica-proxy/Dockerfile -t trading-replica-proxy:ci .
+          docker build -f ops/trading-replica-proxy/Dockerfile.resolver -t trading-replica-resolver:ci .
   candidate:
-    needs: verify
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.run_attempt == 1
+    needs: [verify, proxy-build]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1
     runs-on: ubuntu-latest
     environment: staging
-    timeout-minutes: 15
+    timeout-minutes: 35
     env:
       OCI_COOLIFY_URL: ${{ secrets.OCI_COOLIFY_URL }}
       OCI_COOLIFY_TOKEN: ${{ secrets.OCI_COOLIFY_TOKEN }}
