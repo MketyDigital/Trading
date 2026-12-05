@@ -100,7 +100,7 @@ test('bounded compression and rollback preserve every journal identity and check
   put.run(2,'key-2','trading_event','event-2','upsert','{"small":true}','2026-12-04');
   sqlite.exec("INSERT INTO trading_replication_counters VALUES ('d1_to_postgres',1,2); INSERT INTO trading_replication_checkpoints VALUES ('trading-passive-replica-v1','d1_to_postgres',1,0,'2026-12-04')");
   const snapshot=()=>({
-   journal:sqlite.prepare('SELECT * FROM trading_replication_journal ORDER BY sequence').all(),
+   journal:sqlite.prepare('SELECT * FROM trading_replication_journal ORDER BY sequence').all().map(row=>({...row})),
    counter:sqlite.prepare('SELECT * FROM trading_replication_counters').all(),
    checkpoint:sqlite.prepare('SELECT * FROM trading_replication_checkpoints').all(),
    control:sqlite.prepare('SELECT * FROM trading_storage_control').all(),
