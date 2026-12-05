@@ -56,5 +56,14 @@ if(coolifyUrl&&coolifyToken){
  report.coolify={ok:false,status:httpStatus,stage,reason};
  }
 }else report.coolify={ok:false,reason:'credential_unavailable'};
+// Independently classify the exact permissions needed for a separate
+// Trading VPC candidate. Never return raw certificate or origin payloads.
+const permissionChecks=await Promise.all([
+ ['hyperdrive_configs','/hyperdrive/configs?per_page=100'],
+ ['vpc_services','/connectivity/directory/services'],
+ ['mtls_certificates','/mtls_certificates?per_page=100'],
+ ['tunnel_inventory','/cfd_tunnel?is_deleted=false&per_page=100']
+].map(async ([name,path])=>[name,safe(await get(path))]));
+report.candidatePermissionReads=Object.fromEntries(permissionChecks);
 console.log('Private PostgreSQL connectivity metadata (no credentials, hosts or IDs): '+JSON.stringify(report));
 fs.writeFileSync('trading-pg-connectivity.json',JSON.stringify(report,null,2)+'\n');
