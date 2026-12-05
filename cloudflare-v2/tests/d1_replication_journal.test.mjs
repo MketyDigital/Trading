@@ -86,3 +86,39 @@ test('lossless compressed outbox payloads preserve original bytes, duplicate sem
   await assert.rejects(()=>journal.append({...input,idempotencyKey:'collision',payload:[JOURNAL_CODEC,1,'x','y']}),/Reserved replication payload codec marker/);
  }finally{db.close();}
 });
+
+test('bounded compression and rollback preserve every journal identity and checkpoint; CAS refuses concurrent changes', async()=>{
+ const sqlite=new DatabaseSync(':memory:');
+ try{
+  sqlite.exec(readFileSync(new URL('../db/d1-migrations/0001_trading_storage_replication.sql',import.meta.url),'utf8'));
+  sqlite.exec("UPDATE trading_storage_control SET writes_fenced=0 WHERE singleton_id=1");
+  const put=sqlite.prepare("INSERT INTO trading_replication_journal(direction,authority_epoch,sequence,idempotency_key,entity_type,entity_id,operation,payload_json,created_at) VALUES ('d1_to_postgres',1,?,?,?,?,?,?,?)");
+  const original=JSON.stringify({details:'αβ trade observation '.repeat(800),state:'CLOSED'});
+  const compact=compactReplicationPayloadJson(original);
+  assert.notEqual(compact,original);
+  put.run(1,'key-1','trading_event','event-1','upsert',original,'2026-12-04');
+  put.run(2,'key-2','trading_event','event-2','upsert','{"small":true}','2026-12-04');
+  sqlite.exec("INSERT INTO trading_replication_counters VALUES ('d1_to_postgres',1,2); INSERT INTO trading_replication_checkpoints VALUES ('trading-passive-replica-v1','d1_to_postgres',1,0,'2026-12-04')");
+  const snapshot=()=>({
+   journal:sqlite.prepare('SELECT * FROM trading_replication_journal ORDER BY sequence').all().map(row=>({...row})),
+   counter:sqlite.prepare('SELECT * FROM trading_replication_counters').all(),
+   checkpoint:sqlite.prepare('SELECT * FROM trading_replication_checkpoints').all(),
+   control:sqlite.prepare('SELECT * FROM trading_storage_control').all(),
+   runtime:sqlite.prepare('SELECT * FROM trading_runtime_controls ORDER BY control_key').all()
+  });
+  const before=snapshot();
+  const cas=sqlite.prepare("UPDATE trading_replication_journal SET payload_json=? WHERE direction='d1_to_postgres' AND authority_epoch=1 AND sequence=? AND payload_json=? AND EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=1 AND writes_fenced=0)");
+  assert.equal(Number(cas.run(compact,1,original).changes),1);
+  assert.equal(Number(cas.run(compact,1,original).changes),0);
+  const after=snapshot();
+  assert.equal(decodeReplicationPayloadJson(after.journal[0].payload_json),original);
+  assert.deepEqual({...after,journal:after.journal.map(row=>({...row,payload_json:decodeReplicationPayloadJson(row.payload_json)}))},before);
+  // Refuse a stale compare-and-swap or a change during fencing.
+  assert.equal(Number(cas.run(original,1,'{"different":true}').changes),0);
+  sqlite.exec("UPDATE trading_storage_control SET writes_fenced=1 WHERE singleton_id=1");
+  assert.equal(Number(cas.run(original,1,compact).changes),0);
+  sqlite.exec("UPDATE trading_storage_control SET writes_fenced=0 WHERE singleton_id=1");
+  assert.equal(Number(cas.run(decodeReplicationPayloadJson(compact),1,compact).changes),1);
+  assert.deepEqual(snapshot(),before);
+ }finally{sqlite.close();}
+});
