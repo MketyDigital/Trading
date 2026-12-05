@@ -76,3 +76,16 @@ test('private DNS resolution pins one IPv4 and rejects public, mixed, empty and 
  for(const rows of [[],[record('8.8.8.8')],[record('10.0.0.1'),record('8.8.8.8')],[record('10.0.0.1'),record('10.0.0.2')],[record('fd00::1',6)]])await assert.rejects(resolve(rows));
  await assert.rejects(resolvePrivateOrigin('8.8.8.8',async()=>[]));
 });
+
+import {classifyHyperdriveErrors,createWhenRoutable} from './trading_replica_vpc_route.mjs';
+test('classify provider errors without exposing raw text; retry only explicit routing propagation',async()=>{
+ assert.deepEqual(classifyHyperdriveErrors([{code:2015,message:'destination_not_found internal details'}]),{codes:[2015],kind:'route_not_ready'});
+ assert.equal(classifyHyperdriveErrors([{code:2015,message:'TLS cert validation failed'}]).kind,'tls');
+ assert.equal(classifyHyperdriveErrors([{code:2015,message:'Internal error'}]).kind,'generic_2015');
+ let calls=0,checks=0,pauses=0;
+ const transient=Object.assign(Error('safe'),{apiKind:'route_not_ready'});
+ assert.equal(await createWhenRoutable({create:async()=>{if(++calls<3)throw transient;return 'ok';},assertAbsent:async()=>{checks++;},pause:async()=>{pauses++;}}),'ok');
+ assert.deepEqual([calls,checks,pauses],[3,2,2]);
+ await assert.rejects(createWhenRoutable({create:async()=>{throw Error('nonretryable');},assertAbsent:async()=>{throw Error('must not retry');},pause:async()=>{}}),/nonretryable/);
+ await assert.rejects(createWhenRoutable({create:async()=>{throw transient;},assertAbsent:async()=>{throw Error('resource appeared');},pause:async()=>{}}),/resource appeared/);
+});

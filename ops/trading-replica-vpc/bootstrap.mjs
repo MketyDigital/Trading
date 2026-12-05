@@ -7,7 +7,7 @@ import {provisionReplicaRole} from './role.mjs';
 import {createServer} from 'node:http';
 const server=createServer((req,res)=>{if(req.url!=='/health'){res.writeHead(404).end();return;}res.writeHead(200,{'Content-Type':'application/json'}).end('{"ok":true}');});
 server.listen(3000,'0.0.0.0');
-let client,stage='confirmation',originChecks;
+let client,replica,stage='confirmation',originChecks;
 try{
  if(process.env.TRADING_REPLICA_CONFIRM!=='PROVISION_TRADING_REPLICA_VPC')throw Error('confirmation missing');
  stage='database_url';
@@ -40,6 +40,15 @@ try{
  if(inventory?.existing!==recoverExisting)throw Error('existing replica role or role inventory unavailable');
  stage='role_provision';
  const proof=await provisionReplicaRole(client,{password:process.env.TRADING_REPLICA_PASSWORD,expectedDatabase:'mkety',recoverExisting});
+ stage='restricted_login';
+ const restrictedUrl=new URL(url);
+ restrictedUrl.username='trading_replica_vpc';restrictedUrl.password=process.env.TRADING_REPLICA_PASSWORD;
+ replica=new Client({connectionString:restrictedUrl.toString(),connectionTimeoutMillis:10000,query_timeout:10000});
+ await replica.connect();
+ await replica.query('BEGIN READ ONLY');
+ const login=(await replica.query("SELECT current_user AS role,current_database() AS database,(SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()) AS ssl,active_authority,authority_epoch,writes_fenced FROM trading_storage.authority_control WHERE singleton_id=1")).rows[0];
+ if(login?.role!=='trading_replica_vpc'||login.database!=='mkety'||login.ssl!==true||login.active_authority!=='d1'||Number(login.authority_epoch)!==1||login.writes_fenced!==true)throw Error('restricted login proof failed');
+ await replica.query('ROLLBACK');await replica.end();replica=null;
  // This transport record is read only by the protected runner; CA is a
  // public certificate, never a private key. The runner never prints it.
  console.log('TRADING_REPLICA_BOOTSTRAP_OK='+JSON.stringify({proof,ip:origin.ip,port:5432,ca}));
@@ -49,4 +58,4 @@ try{
  const rawCode=String(e?.code||'');
  const code=/^[0-9A-Z]{5}$/.test(rawCode)||knownCodes.has(rawCode)?rawCode:'SAFETY_GATE';
  console.log('TRADING_REPLICA_BOOTSTRAP_FAILED='+JSON.stringify({stage,code,originChecks,reason:/^Replica role provisioning failed at [a-z_]+ \([A-Z0-9_]+\)$/.test(message)?message:'bootstrap_safety_gate'}));
-}finally{await client?.end().catch(()=>{});}
+}finally{await replica?.end().catch(()=>{});await client?.end().catch(()=>{});}
