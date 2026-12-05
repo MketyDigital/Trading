@@ -16,7 +16,11 @@ const database='hgxwkiyxgbmb2i3pl57kmxc8',project='0zqhpkprlhtvlacmsgmfyyhs',ser
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function request(root,token,path,method='GET',body){
  const res=await fetch(root+path,{method,redirect:'manual',headers:{Authorization:'Bearer '+token,Accept:'application/json',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(60000)});
- if(!res.ok)throw Error((root===cf?'Cloudflare':'Coolify')+' '+method+' HTTP '+res.status);
+ if(!res.ok){
+  const err=Error((root===cf?'Cloudflare':'Coolify')+' '+method+' HTTP '+res.status);
+  if(root===cf){const body=await res.json().catch(()=>null);err.apiCodes=(Array.isArray(body?.errors)?body.errors:[]).map(x=>x.code).filter(x=>Number.isSafeInteger(x)&&x>=1000&&x<=9999999).slice(0,8);}
+  throw err;
+ }
  if(method==='DELETE'&&root!==cf)return null;
  const json=await res.json();
  if(root===cf){if(json.success!==true)throw Error('Cloudflare API rejected operation');return json.result;}
@@ -26,8 +30,9 @@ const cloud=(path,method,body)=>request(cf,cfToken,path,method,body),cool=(path,
 const rows=x=>Array.isArray(x)?x:Array.isArray(x?.data)?x.data:Array.isArray(x?.result)?x.result:[];
 const uuid=x=>typeof x==='string'&&/^[a-f0-9-]{36}$/i.test(x);
 const hdId=x=>typeof x==='string'&&/^[a-f0-9]{32}$/i.test(x);
+const recovery=process.env.TRADING_REPLICA_RECOVERY==='RECOVER_UNUSED_TRADING_ROLE_47527450510';
 const temp=resolve('cloudflare-v2/.trading-replica-vpc-'+runId);
-let app=null,appAttempt=false,probeAttempt=false,certificate=null,service=null,hyperdrive=null,roleMayExist=false,stage='preflight';
+let app=null,appAttempt=false,probeAttempt=false,certificate=null,ownedCertificate=false,service=null,hyperdrive=null,roleMayExist=false,stage='preflight';
 const report={ok:false,stage,roleMayExist:false,cleanup:{},productionBindingChanged:false};
 try{
  const [dbPayload,envPayload,tunnels,configs,services,certs]=await Promise.all([cool('/databases/'+database),cool('/projects/'+project+'/environments'),cloud('/cfd_tunnel?is_deleted=false&per_page=100'),cloud('/hyperdrive/configs?per_page=100'),cloud('/connectivity/directory/services'),cloud('/mtls_certificates?per_page=100')]);
@@ -39,14 +44,14 @@ try{
  const tunnel=tunnels.filter(x=>x.name==='mkety-production-vpc'&&x.status==='healthy');
  const modern=configs.filter(x=>x.name==='mkety-production-db-v2'&&x.origin?.database==='mkety');
  if(tunnel.length!==1||!uuid(tunnel[0].id)||modern.length!==1||!(modern[0].origin.service_id||modern[0].origin.vpc_service_id))throw Error('existing VPC path not confirmed');
- if(configs.some(x=>x.name===hdName)||services.some(x=>x.name===serviceName)||certs.some(x=>x.name===caName))throw Error('candidate resources already exist; inspect before rerunning');
+ if(configs.some(x=>x.name===hdName||x.origin?.user==='trading_replica_vpc')||services.some(x=>x.name===serviceName))throw Error('candidate resources already exist; inspect before rerunning');
  stage='private_bootstrap';
  appAttempt=true;
  const created=await cool('/applications/public','POST',{project_uuid:project,server_uuid:server,environment_uuid:environment,git_repository:'https://github.com/MketyDigital/Trading',git_branch:'main',git_commit_sha:sha,build_pack:'dockerfile',dockerfile_location:'/ops/trading-replica-vpc/Dockerfile',ports_exposes:'3000',name:appName,description:'Temporary restricted Trading replica role bootstrap',autogenerate_domain:false,connect_to_docker_network:true,instant_deploy:false});
  if(!/^[a-z0-9-]{8,64}$/i.test(created?.uuid||''))throw Error('bootstrap app identity unavailable');
  app=created.uuid;
  await cool('/applications/'+app+'/storages','POST',{type:'file',is_host_file:true,fs_path:'/data/coolify/ssl/coolify-ca.crt',mount_path:'/etc/ssl/certs/coolify-ca.crt'});
- for(const [key,value] of [['TRADING_PG_STAGING_DATABASE_URL',dbUrl],['TRADING_REPLICA_PASSWORD',password],['TRADING_REPLICA_CONFIRM','PROVISION_TRADING_REPLICA_VPC']]){
+ for(const [key,value] of [['TRADING_PG_STAGING_DATABASE_URL',dbUrl],['TRADING_REPLICA_PASSWORD',password],['TRADING_REPLICA_CONFIRM','PROVISION_TRADING_REPLICA_VPC'],...(recovery?[['TRADING_REPLICA_RECOVERY','RECOVER_UNUSED_TRADING_ROLE_47527450510']]:[])]){
  await cool('/applications/'+app+'/envs','POST',{key,value,is_preview:false,is_literal:true,is_multiline:false,is_shown_once:key!=='TRADING_REPLICA_CONFIRM'});
  }
  roleMayExist=true;
@@ -79,9 +84,22 @@ try{
  // The bootstrap no longer needs the administrative credential.
  await cool('/applications/'+app,'DELETE');app=null;appAttempt=false;report.cleanup.bootstrap='deleted';
  stage='private_ca';
- const createdCa=await cloud('/mtls_certificates','POST',{name:caName,ca:true,certificates:bootstrap.ca});
- if(!uuid(createdCa?.id))throw Error('private CA creation not confirmed');
- certificate=createdCa.id;
+ // Compare decoded certificate identity, never name or raw PEM formatting.
+ const matches=[];
+ for(const item of certs.filter(x=>x.ca===true&&uuid(x.id))){
+  const full=typeof item.certificates==='string'?item:await cloud('/mtls_certificates/'+item.id);
+  const blocks=String(full?.certificates||'').match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g)||[];
+  if(blocks.length===1&&new X509Certificate(blocks[0]).fingerprint256===cert.fingerprint256)matches.push(item.id);
+ }
+ if(matches.length>1)throw Error('ambiguous identical private CA');
+ if(matches.length===1){certificate=matches[0];report.caReused=true;}
+ else{
+  if(certs.some(x=>x.name===caName))throw Error('existing named CA differs from trusted CA');
+  const createdCa=await cloud('/mtls_certificates','POST',{name:caName,ca:true,certificates:cert.toString()});
+  if(!uuid(createdCa?.id))throw Error('private CA creation not confirmed');
+  certificate=createdCa.id;ownedCertificate=true;
+  report.caReused=false;
+ }
  stage='vpc_service';
  const createdService=await cloud('/connectivity/directory/services','POST',{name:serviceName,type:'tcp',tcp_port:5432,app_protocol:'postgresql',host:{ipv4:bootstrap.ip,network:{tunnel_id:tunnel[0].id}},tls_settings:{cert_verification_mode:'verify_ca',certificate_authority:certificate}});
  if(!uuid(createdService?.service_id))throw Error('VPC service creation not confirmed');
@@ -114,7 +132,7 @@ try{
  }
  if(!report.probe?.ok||!report.probe.restrictedRole||!report.probe.fenced||!report.probe.lockVerified)throw Error('restricted Hyperdrive proof failed');
  report.ok=true;report.hyperdriveId=hyperdrive;report.serviceId=service;report.certificateId=certificate;report.stage='candidate_verified';
-}catch(e){report.stage=stage;report.failure=/^(Cloudflare|Coolify) [A-Z]+ HTTP \d+$/.test(e.message)?e.message:/^[a-zA-Z ]{1,100}$/.test(e.message)?e.message:'candidate_failed';}
+}catch(e){if(e.apiCodes?.length)report.cloudflareErrorCodes=e.apiCodes;report.stage=stage;report.failure=/^(Cloudflare|Coolify) [A-Z]+ HTTP \d+$/.test(e.message)?e.message:/^[a-zA-Z ]{1,100}$/.test(e.message)?e.message:'candidate_failed';}
 finally{
  report.roleMayExist=roleMayExist;
  try{
@@ -126,7 +144,7 @@ finally{
  // Only remove newly-created candidate IDs from this run on failure. Never
  // edit or delete the existing shared Hyperdrive, tunnel, proxy or database.
  if(!report.ok){
- for(const [key,path,id] of [['hyperdrive','/hyperdrive/configs/',hyperdrive],['service','/connectivity/directory/services/',service],['certificate','/mtls_certificates/',certificate]]){
+ for(const [key,path,id] of [['hyperdrive','/hyperdrive/configs/',hyperdrive],['service','/connectivity/directory/services/',service],['certificate','/mtls_certificates/',ownedCertificate?certificate:null]]){
  if(id){try{await cloud(path+id,'DELETE');report.cleanup[key]='deleted';}catch{report.cleanup[key]='unconfirmed';}}
  }
  }

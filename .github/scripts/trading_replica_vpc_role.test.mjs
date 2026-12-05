@@ -46,7 +46,15 @@ test('disposable PostgreSQL: fail closed on inherited access, verify role login 
  await assert.rejects(replica.query("UPDATE trading_storage.authority_control SET writes_fenced=false WHERE singleton_id=1"),e=>e.code==='42501');
  await assert.rejects(replica.query('SELECT * FROM public.other_product_private'),e=>e.code==='42501');
  await assert.rejects(replica.query('CREATE TABLE trading_storage.unauthorized(id int)'),e=>e.code==='42501');
+ await assert.rejects(provisionReplicaRole(admin,{password:randomBytes(32).toString('hex'),expectedDatabase:'trading_ci',recoverExisting:true}),/recovery_scope/);
  }finally{await replica.end();}
+ const next=randomBytes(32).toString('hex');
+ await admin.query('GRANT TRUNCATE ON trading_storage.trading_events TO trading_replica_vpc');
+ await assert.rejects(provisionReplicaRole(admin,{password:next,expectedDatabase:'trading_ci',recoverExisting:true}),/recovery_scope/);
+ await admin.query('REVOKE TRUNCATE ON trading_storage.trading_events FROM trading_replica_vpc');
+ await provisionReplicaRole(admin,{password:next,expectedDatabase:'trading_ci',recoverExisting:true});
+ u.password=next;
+ const recovered=new Client({connectionString:u.toString()});await recovered.connect();await recovered.end();
  }finally{await admin.end();}
 });
 
