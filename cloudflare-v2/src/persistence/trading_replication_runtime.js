@@ -1,6 +1,6 @@
 import { D1ReplicationJournal } from './d1_replication_journal.js';
 import { PostgresReplicationJournal } from './postgres_replication_journal.js';
-import { replayReplicationPage } from './replication_runner.js';
+import { replayReplicationPage, ReplicationPageApplyError } from './replication_runner.js';
 import { applyTradingReplicationEvent } from './trading_replication_dispatcher.js';
 import { createPostgresTradingDatabase } from './postgres_database.js';
 import { resolveTradingStorageAuthority, verifyTradingStorageAuthority } from './trading_storage_authority.js';
@@ -182,7 +182,13 @@ export async function createTradingReplicationRuntime(env = {}, {
             saveCheckpoint: value => saveCheckpoint(authority, postgresDatabase, value),
           });
         } catch (error) {
-          blocked = { sequence: Number(error?.received || checkpoint + 1), errorCode: safeReplicationErrorCode(error) };
+          if (error instanceof ReplicationPageApplyError) {
+            checkpoint = error.checkpoint;
+            applied += error.applied;
+            blocked = { sequence: error.sequence, errorCode: safeReplicationErrorCode(error.cause) };
+          } else {
+            blocked = { sequence: Number(error?.received || checkpoint + 1), errorCode: safeReplicationErrorCode(error) };
+          }
           break;
         }
         pages += 1;
