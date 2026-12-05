@@ -23,8 +23,16 @@ export class PostgresTradingDatabase {
   async connect() {
     if (this.closed) throw new Error('PostgreSQL session is closed');
     if (!this.connected) {
-      await this.client.connect();
-      this.connected = true;
+      try {
+        await this.client.connect();
+        this.connected = true;
+      } catch (error) {
+        // A failed node-postgres Client cannot safely be reused. Close it
+        // without replacing the original connection failure classification.
+        this.closed = true;
+        try { await this.client.end(); } catch { /* preserve connection error */ }
+        throw error;
+      }
     }
     return this;
   }
@@ -59,11 +67,11 @@ export class PostgresTradingDatabase {
   }
 }
 
-export async function createPostgresTradingDatabase(hyperdrive, { ClientClass } = {}) {
+export async function createPostgresTradingDatabase(hyperdrive, { ClientClass, lazy = false } = {}) {
   const connectionString = String(hyperdrive?.connectionString || '').trim();
   if (!connectionString) throw new Error('Dedicated TRADING_PG Hyperdrive connectionString is required');
   const Client = ClientClass || (await import('pg')).Client;
   const db = new PostgresTradingDatabase(new Client({ connectionString }));
-  await db.connect();
+  if (!lazy) await db.connect();
   return db;
 }
