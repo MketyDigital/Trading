@@ -60,7 +60,12 @@ try{
  const log=await cool('/applications/'+app+'/logs?lines=100&show_timestamps=false');
  const lines=String(log.logs||'').split(/\r?\n/);
  const failure=lines.find(x=>x.startsWith('TRADING_REPLICA_BOOTSTRAP_FAILED='));
- if(failure){let reason;try{reason=JSON.parse(failure.slice('TRADING_REPLICA_BOOTSTRAP_FAILED='.length)).reason;}catch{}if(/^Replica role provisioning failed at [a-z_]+ \([A-Z0-9_]+\)$/.test(reason||''))report.roleFailure=reason;throw Error('role bootstrap failed');}
+ if(failure){let evidence;try{evidence=JSON.parse(failure.slice('TRADING_REPLICA_BOOTSTRAP_FAILED='.length));}catch{}
+ const stages=new Set(['confirmation','database_url','ca_read','ca_validate','client_config','connect','private_origin_query','private_origin_gate','role_inventory','role_provision']);
+ if(stages.has(evidence?.stage))report.bootstrapFailureStage=evidence.stage;
+ if(/^[A-Z0-9_]{1,48}$/.test(evidence?.code||''))report.bootstrapFailureCode=evidence.code;
+ if(/^Replica role provisioning failed at [a-z_]+ \([A-Z0-9_]+\)$/.test(evidence?.reason||''))report.roleFailure=evidence.reason;
+ throw Error('role bootstrap failed');}
  const success=lines.find(x=>x.startsWith('TRADING_REPLICA_BOOTSTRAP_OK='));
  if(success){bootstrap=JSON.parse(success.slice('TRADING_REPLICA_BOOTSTRAP_OK='.length));break;}
  await pause(5000);
