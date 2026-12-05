@@ -1,0 +1,41 @@
+name: Trading Hyperdrive Connection Comparison
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/trading-hyperdrive-comparison.yml
+      - .github/scripts/trading_hyperdrive_comparison.mjs
+permissions:
+  contents: read
+concurrency:
+  group: trading-hyperdrive-comparison
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 8
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+        working-directory: cloudflare-v2
+      - name: Compare both existing paths with the Trading PostgreSQL driver
+        run: node .github/scripts/trading_hyperdrive_comparison.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trading-hyperdrive-comparison-${{ github.run_id }}
+          path: trading-hd-comparison.json
+          if-no-files-found: ignore
+          retention-days: 90
