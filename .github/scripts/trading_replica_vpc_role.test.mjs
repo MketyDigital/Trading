@@ -1,0 +1,51 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync,readdirSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { provisionReplicaRole,REPLICA_ROLE,REPLICA_TABLES,scramVerifier } from '../../ops/trading-replica-vpc/role.mjs';
+const require=createRequire(new URL('../../cloudflare-v2/package.json',import.meta.url));
+const {Client}=require('pg');
+test('SCRAM verifier never contains the generated password',()=>{
+ const p='a'.repeat(64);
+ assert.match(scramVerifier(p,Buffer.alloc(16)),/^SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/);
+ assert.ok(!scramVerifier(p).includes(p));
+ assert.throws(()=>scramVerifier("bad'password"));
+});
+test('disposable PostgreSQL: fail closed on inherited access, verify role login and exact passive lock/DML grants',async()=>{
+ const raw=process.env.TRADING_REPLICA_TEST_URL;
+ assert.ok(raw);
+ const u=new URL(raw);assert.equal(u.hostname,'127.0.0.1');assert.equal(u.pathname,'/trading_ci');assert.equal(u.username,'trading_ci');
+ const admin=new Client({connectionString:raw});await admin.connect();
+ try{
+ await admin.query('CREATE ROLE trading_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT');
+ await admin.query('CREATE SCHEMA trading_storage AUTHORIZATION trading_owner');
+ // Build the exact existing reviewed schema as the restricted owner.
+ await admin.query('SET ROLE trading_owner');
+ const dir=new URL('../../cloudflare-v2/db/postgres-migrations/',import.meta.url);
+ for(const file of readdirSync(dir).filter(x=>x.endsWith('.sql')).sort())await admin.query(readFileSync(new URL(file,dir),'utf8'));
+ await admin.query('CREATE TABLE trading_storage.schema_migrations(version text PRIMARY KEY)');
+ await admin.query('RESET ROLE');
+ await admin.query('CREATE TABLE public.other_product_private(id integer)');
+ await admin.query('GRANT SELECT ON public.other_product_private TO PUBLIC');
+ const password=randomBytes(32).toString('hex');
+ await assert.rejects(provisionReplicaRole(admin,{password,expectedDatabase:'trading_ci'}),/verify_scope/);
+ assert.equal((await admin.query("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='trading_replica_vpc') AS exists")).rows[0].exists,false);
+ await admin.query('REVOKE SELECT ON public.other_product_private FROM PUBLIC');
+ const proof=await provisionReplicaRole(admin,{password,expectedDatabase:'trading_ci'});
+ assert.equal(proof.tables,REPLICA_TABLES.length);
+ await assert.rejects(provisionReplicaRole(admin,{password,expectedDatabase:'trading_ci'}),/identity/);
+ u.username=REPLICA_ROLE;u.password=password;
+ const replica=new Client({connectionString:u.toString()});await replica.connect();
+ try{
+ assert.equal((await replica.query('SELECT current_user AS role')).rows[0].role,REPLICA_ROLE);
+ await replica.query('BEGIN');
+ assert.equal((await replica.query('SELECT active_authority FROM trading_storage.authority_control WHERE singleton_id=1 FOR SHARE')).rows[0].active_authority,'d1');
+ await replica.query("INSERT INTO trading_storage.trading_workspace_access(id) VALUES('00000000-0000-4000-8000-000000000001')");
+ await replica.query('ROLLBACK');
+ await assert.rejects(replica.query("UPDATE trading_storage.authority_control SET writes_fenced=false WHERE singleton_id=1"),e=>e.code==='42501');
+ await assert.rejects(replica.query('SELECT * FROM public.other_product_private'),e=>e.code==='42501');
+ await assert.rejects(replica.query('CREATE TABLE trading_storage.unauthorized(id int)'),e=>e.code==='42501');
+ }finally{await replica.end();}
+ }finally{await admin.end();}
+});
