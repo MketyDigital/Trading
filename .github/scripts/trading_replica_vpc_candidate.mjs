@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { isIP } from 'node:net';
 import {classifyHyperdriveErrors,createWhenRoutable} from './trading_replica_vpc_route.mjs';
+import {PROXY_NAME,createProxy} from './trading_replica_vpc_proxy.mjs';
 const {CLOUDFLARE_ACCOUNT_ID:account,CLOUDFLARE_API_TOKEN:cfToken,OCI_COOLIFY_URL:rawUrl,OCI_COOLIFY_TOKEN:rawToken,TRADING_PG_STAGING_DATABASE_URL:dbUrl,GITHUB_SHA:sha,GITHUB_RUN_ID:runId}=process.env;
 if(!/^[a-f0-9]{32}$/i.test(account||'')||!cfToken||!rawUrl||!rawToken||!dbUrl||! /^[a-f0-9]{40}$/.test(sha||'')||!/^\d+$/.test(runId||''))throw Error('protected inputs unavailable');
 const url=new URL(rawUrl.trim());
@@ -35,6 +36,8 @@ const recovery=process.env.TRADING_REPLICA_RECOVERY==='RECOVER_UNUSED_TRADING_RO
 const temp=resolve('cloudflare-v2/.trading-replica-vpc-'+runId);
 let app=null,appAttempt=false,probeAttempt=false,certificate=null,ownedCertificate=false,service=null,hyperdrive=null,roleMayExist=false,stage='preflight';
 const report={ok:false,stage,roleMayExist:false,cleanup:{},productionBindingChanged:false};
+const proxyState={};
+const useProxy=process.env.TRADING_REPLICA_PROXY==='DEDICATED_ORIGIN_CA_PROXY_47551016555';
 try{
  const [dbPayload,envPayload,tunnels,configs,services,certs]=await Promise.all([cool('/databases/'+database),cool('/projects/'+project+'/environments'),cloud('/cfd_tunnel?is_deleted=false&per_page=100'),cloud('/hyperdrive/configs?per_page=100'),cloud('/connectivity/directory/services'),cloud('/mtls_certificates?per_page=100')]);
  const db=dbPayload.database??dbPayload.data??dbPayload;
@@ -46,6 +49,7 @@ try{
  const modern=configs.filter(x=>x.name==='mkety-production-db-v2'&&x.origin?.database==='mkety');
  if(tunnel.length!==1||!uuid(tunnel[0].id)||modern.length!==1||!(modern[0].origin.service_id||modern[0].origin.vpc_service_id))throw Error('existing VPC path not confirmed');
  if(configs.some(x=>x.name===hdName||x.origin?.user==='trading_replica_vpc')||services.some(x=>x.name===serviceName))throw Error('candidate resources already exist; inspect before rerunning');
+ if(useProxy){const apps=rows(await cool('/applications'));if(apps.some(x=>x.name===PROXY_NAME))throw Error('candidate proxy already exists');}
  stage='private_bootstrap';
  appAttempt=true;
  const created=await cool('/applications/public','POST',{project_uuid:project,server_uuid:server,environment_uuid:environment,git_repository:'https://github.com/MketyDigital/Trading',git_branch:'main',git_commit_sha:sha,build_pack:'dockerfile',dockerfile_location:'/ops/trading-replica-vpc/Dockerfile',ports_exposes:'3000',name:appName,description:'Temporary restricted Trading replica role bootstrap',autogenerate_domain:false,connect_to_docker_network:true,instant_deploy:false});
@@ -84,6 +88,16 @@ try{
  console.log('Restricted passive replica role verified: '+JSON.stringify(report.role));
  // The bootstrap no longer needs the administrative credential.
  await cool('/applications/'+app,'DELETE');app=null;appAttempt=false;report.cleanup.bootstrap='deleted';
+ if(useProxy){
+ stage='dedicated_tls_proxy';
+ const ip=await createProxy({cool,accountToken:cfToken,project,server,environment,sha,runId,dbUrl,password,pause,state:proxyState,mask:x=>console.log('::add-mask::'+x)});
+ report.proxyVerified=proxyState.proxyVerified===true;
+ stage='vpc_service';
+ const createdService=await cloud('/connectivity/directory/services','POST',{name:serviceName,type:'tcp',tcp_port:6432,app_protocol:'postgresql',host:{ipv4:ip,network:{tunnel_id:tunnel[0].id}},tls_settings:{cert_verification_mode:'verify_ca'}});
+ if(!uuid(createdService?.service_id))throw Error('VPC proxy service creation not confirmed');
+ service=createdService.service_id;
+ if(createdService.tls_settings?.cert_verification_mode!=='verify_ca'||createdService.tls_settings?.certificate_authority)throw Error('VPC proxy TLS verification not confirmed');
+ }else{
  stage='private_ca';
  // Compare decoded certificate identity, never name or raw PEM formatting.
  const matches=[];
@@ -106,6 +120,8 @@ try{
  if(!uuid(createdService?.service_id))throw Error('VPC service creation not confirmed');
  service=createdService.service_id;
  if(createdService.tls_settings?.cert_verification_mode!=='verify_ca'||createdService.tls_settings?.certificate_authority!==certificate)throw Error('VPC certificate verification not confirmed');
+
+ }
  stage='hyperdrive';
  // Allow the new private service to propagate before creating the pool.
  await pause(6000);
@@ -135,8 +151,8 @@ try{
  if(response.ok){report.probe=await response.json();if(report.probe.ok===true)break;if(!['08006','08001','UNKNOWN'].includes(report.probe.code))break;}
  if(i<4)await pause(3000);
  }
- if(!report.probe?.ok||!report.probe.restrictedRole||!report.probe.fenced||!report.probe.lockVerified)throw Error('restricted Hyperdrive proof failed');
- report.ok=true;report.hyperdriveId=hyperdrive;report.serviceId=service;report.certificateId=certificate;report.stage='candidate_verified';
+ if(!report.probe?.ok||!report.probe.restrictedRole||!report.probe.readOnly||report.probe.authority!=='d1'||report.probe.epoch!==1||!report.probe.fenced||!report.probe.lockVerified)throw Error('restricted Hyperdrive proof failed');
+ report.ok=true;report.hyperdriveId=hyperdrive;report.serviceId=service;report.certificateId=certificate;if(useProxy)report.proxy={appId:proxyState.proxy,originCertificateId:proxyState.originCertificate};report.stage='candidate_verified';
 }catch(e){if(e.apiCodes?.length)report.cloudflareErrorCodes=e.apiCodes;if(e.apiKind)report.cloudflareErrorKind=e.apiKind;report.stage=stage;report.failure=/^(Cloudflare|Coolify) [A-Z]+ HTTP \d+$/.test(e.message)?e.message:/^[a-zA-Z ]{1,100}$/.test(e.message)?e.message:'candidate_failed';}
 finally{
  report.roleMayExist=roleMayExist;
@@ -153,8 +169,24 @@ finally{
  if(id){try{await cloud(path+id,'DELETE');report.cleanup[key]='deleted';}catch{report.cleanup[key]='unconfirmed';}}
  }
  }
+ // Remove the ephemeral resolver on every outcome; retain only a proven proxy.
+ async function cleanupProxyApp(key,name,attempt){
+  if(!attempt)return;
+  try{
+   let id=proxyState[key];
+   if(!id){const items=rows(await cool('/applications')).filter(x=>x.name===name);if(items.length>1)throw Error('ambiguous proxy app');id=items[0]?.uuid;}
+   if(id){if(!/^[a-z0-9-]{8,64}$/i.test(id))throw Error('invalid proxy app identity');await cool('/applications/'+id,'DELETE');report.cleanup[key]='deleted';}
+   else report.cleanup[key]='not_created';
+  }catch{report.cleanup[key]='unconfirmed';}
+ }
+ await cleanupProxyApp('resolver',proxyState.resolverName,proxyState.resolverAttempt);
+ if(!report.ok){
+  await cleanupProxyApp('proxy',proxyState.proxyName,proxyState.proxyAttempt);
+  if(proxyState.originCertificate){try{const r=await fetch('https://api.cloudflare.com/client/v4/certificates/'+proxyState.originCertificate,{method:'DELETE',headers:{Authorization:'Bearer '+cfToken},redirect:'error',signal:AbortSignal.timeout(30000)});const body=await r.json();if(!r.ok||body.success!==true)throw Error('certificate cleanup failed');report.cleanup.originCertificate='deleted';}catch{report.cleanup.originCertificate='unconfirmed';}}
+ }
  fs.rmSync(temp,{recursive:true,force:true});
- const {hyperdriveId,serviceId,certificateId,...safe}=report;
+ const {hyperdriveId,serviceId,certificateId,proxy,...safe}=report;
+ if(useProxy)safe.proxyVerified=proxyState.proxyVerified===true;
  console.log('Trading restricted VPC candidate result: '+JSON.stringify(safe));
  fs.writeFileSync('trading-replica-vpc-candidate.json',JSON.stringify(report,null,2)+'\n');
 }
