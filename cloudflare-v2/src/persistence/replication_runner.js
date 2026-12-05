@@ -7,6 +7,18 @@ export class ReplicationGapError extends Error {
   }
 }
 
+/** A target failure after a contiguous prefix was applied. Any reported
+ * checkpoint is already persisted; never acknowledge the failing event. */
+export class ReplicationPageApplyError extends Error {
+  constructor(cause, sequence, checkpoint, applied) {
+    super(cause instanceof Error ? cause.message : 'Replication apply failed', { cause });
+    this.name = 'ReplicationPageApplyError';
+    this.sequence = sequence;
+    this.checkpoint = checkpoint;
+    this.applied = applied;
+  }
+}
+
 /** Replay one bounded, ordered page. applyEvent must be idempotent. */
 export async function replayReplicationPage({
   journal,
@@ -27,11 +39,18 @@ export async function replayReplicationPage({
   for (const row of rows) {
     const sequence = Number(row.sequence);
     if (sequence !== lastSequence + 1) throw new ReplicationGapError(lastSequence + 1, sequence);
-    await applyEvent(row);
+    try {
+      await applyEvent(row);
+    } catch (error) {
+      // Persist only the confirmed contiguous prefix. If this write fails,
+      // report no progress and let the next run replay idempotently.
+      if (applied) await saveCheckpoint({ direction, authorityEpoch, sequence: lastSequence });
+      throw new ReplicationPageApplyError(error, sequence, lastSequence, applied);
+    }
     lastSequence = sequence;
     applied += 1;
   }
-  // Persist one checkpoint per page to bound D1 writes. If checkpointing fails,
+  // Persist at most one checkpoint per page (including a successful prefix). If checkpointing fails,
   // the whole page replays; target application therefore must be idempotent.
   if (applied) await saveCheckpoint({ direction, authorityEpoch, sequence: lastSequence });
   return { applied, checkpoint: lastSequence, hasMore: fetched.length > pageSize };
