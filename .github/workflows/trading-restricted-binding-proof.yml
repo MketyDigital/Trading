@@ -1,6 +1,10 @@
 name: Trading Restricted Hyperdrive Binding Proof
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/trading-restricted-binding-proof.yml
   pull_request:
     paths:
       - .github/workflows/trading-restricted-binding-proof.yml
@@ -27,7 +31,7 @@ jobs:
           node --check .github/scripts/trading_replica_vpc_worker.mjs
   proof:
     needs: verify
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[trading-binding-proof]'))) && github.run_attempt == 1
     runs-on: ubuntu-latest
     environment: staging
     timeout-minutes: 8
