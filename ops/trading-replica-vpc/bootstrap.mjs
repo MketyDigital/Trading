@@ -6,24 +6,38 @@ import {provisionReplicaRole} from './role.mjs';
 import {createServer} from 'node:http';
 const server=createServer((req,res)=>{if(req.url!=='/health'){res.writeHead(404).end();return;}res.writeHead(200,{'Content-Type':'application/json'}).end('{"ok":true}');});
 server.listen(3000,'0.0.0.0');
-let client;
+let client,stage='confirmation';
 try{
  if(process.env.TRADING_REPLICA_CONFIRM!=='PROVISION_TRADING_REPLICA_VPC')throw Error('confirmation missing');
+ stage='database_url';
  const url=new URL(process.env.TRADING_PG_STAGING_DATABASE_URL||'');
  if(!['postgres:','postgresql:'].includes(url.protocol)||decodeURIComponent(url.pathname)!=='/mkety')throw Error('database identity mismatch');
+ stage='ca_read';
  const ca=await readFile('/etc/ssl/certs/coolify-ca.crt','utf8');
+ stage='ca_validate';
  const cert=new X509Certificate(ca);
  if(!cert.ca||Date.parse(cert.validTo)<=Date.now()||/PRIVATE KEY/.test(ca))throw Error('trusted CA invalid');
  url.searchParams.set('sslmode','verify-ca');url.searchParams.set('sslrootcert','/etc/ssl/certs/coolify-ca.crt');url.searchParams.set('uselibpqcompat','true');
+ stage='client_config';
  client=new Client({connectionString:url.toString(),connectionTimeoutMillis:10000,query_timeout:30000});
+ stage='connect';
  await client.connect();
+ stage='private_origin_query';
  const row=(await client.query("SELECT host(inet_server_addr()) AS ip,inet_server_port() AS port,current_database() AS database,(SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()) AS ssl")).rows[0];
+ stage='private_origin_gate';
  if(row?.database!=='mkety'||row.ssl!==true||row.port!==5432||isIP(row.ip)!==4||!(/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(row.ip)))throw Error('private TLS origin not verified');
+ stage='role_inventory';
+ const inventory=(await client.query("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='trading_replica_vpc') AS existing")).rows[0];
+ if(inventory?.existing!==false)throw Error('existing replica role or role inventory unavailable');
+ stage='role_provision';
  const proof=await provisionReplicaRole(client,{password:process.env.TRADING_REPLICA_PASSWORD,expectedDatabase:'mkety'});
  // This transport record is read only by the protected runner; CA is a
  // public certificate, never a private key. The runner never prints it.
  console.log('TRADING_REPLICA_BOOTSTRAP_OK='+JSON.stringify({proof,ip:row.ip,port:row.port,ca}));
 }catch(e){
  const message=String(e?.message||'');
- console.log('TRADING_REPLICA_BOOTSTRAP_FAILED='+JSON.stringify({reason:/^Replica role provisioning failed at [a-z_]+ \([A-Z0-9_]+\)$/.test(message)?message:'bootstrap_safety_gate'}));
+ const knownCodes=new Set(['ENOENT','EACCES','EISDIR','ENOTFOUND','EAI_AGAIN','ECONNREFUSED','ECONNRESET','ETIMEDOUT','CERT_HAS_EXPIRED','SELF_SIGNED_CERT_IN_CHAIN','UNABLE_TO_VERIFY_LEAF_SIGNATURE','UNABLE_TO_GET_ISSUER_CERT_LOCALLY','ERR_OSSL_PEM_NO_START_LINE','ERR_TLS_CERT_ALTNAME_INVALID']);
+ const rawCode=String(e?.code||'');
+ const code=/^[0-9A-Z]{5}$/.test(rawCode)||knownCodes.has(rawCode)?rawCode:'SAFETY_GATE';
+ console.log('TRADING_REPLICA_BOOTSTRAP_FAILED='+JSON.stringify({stage,code,reason:/^Replica role provisioning failed at [a-z_]+ \([A-Z0-9_]+\)$/.test(message)?message:'bootstrap_safety_gate'}));
 }finally{await client?.end().catch(()=>{});}
