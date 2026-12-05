@@ -3,6 +3,7 @@ import { randomBytes,X509Certificate } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { isIP } from 'node:net';
+import {classifyHyperdriveErrors,createWhenRoutable} from './trading_replica_vpc_route.mjs';
 const {CLOUDFLARE_ACCOUNT_ID:account,CLOUDFLARE_API_TOKEN:cfToken,OCI_COOLIFY_URL:rawUrl,OCI_COOLIFY_TOKEN:rawToken,TRADING_PG_STAGING_DATABASE_URL:dbUrl,GITHUB_SHA:sha,GITHUB_RUN_ID:runId}=process.env;
 if(!/^[a-f0-9]{32}$/i.test(account||'')||!cfToken||!rawUrl||!rawToken||!dbUrl||! /^[a-f0-9]{40}$/.test(sha||'')||!/^\d+$/.test(runId||''))throw Error('protected inputs unavailable');
 const url=new URL(rawUrl.trim());
@@ -18,7 +19,7 @@ async function request(root,token,path,method='GET',body){
  const res=await fetch(root+path,{method,redirect:'manual',headers:{Authorization:'Bearer '+token,Accept:'application/json',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(60000)});
  if(!res.ok){
   const err=Error((root===cf?'Cloudflare':'Coolify')+' '+method+' HTTP '+res.status);
-  if(root===cf){const body=await res.json().catch(()=>null);err.apiCodes=(Array.isArray(body?.errors)?body.errors:[]).map(x=>x.code).filter(x=>Number.isSafeInteger(x)&&x>=1000&&x<=9999999).slice(0,8);}
+  if(root===cf){const body=await res.json().catch(()=>null);const {codes,kind}=classifyHyperdriveErrors(body?.errors);err.apiCodes=codes;err.apiKind=kind;}
   throw err;
  }
  if(method==='DELETE'&&root!==cf)return null;
@@ -66,7 +67,7 @@ try{
  const lines=String(log.logs||'').split(/\r?\n/);
  const failure=lines.find(x=>x.startsWith('TRADING_REPLICA_BOOTSTRAP_FAILED='));
  if(failure){let evidence;try{evidence=JSON.parse(failure.slice('TRADING_REPLICA_BOOTSTRAP_FAILED='.length));}catch{}
- const stages=new Set(['confirmation','database_url','ca_read','ca_validate','private_dns','client_config','connect','private_origin_query','private_origin_gate','role_inventory','role_provision']);
+ const stages=new Set(['confirmation','database_url','ca_read','ca_validate','private_dns','client_config','connect','private_origin_query','private_origin_gate','role_inventory','role_provision','restricted_login']);
  if(stages.has(evidence?.stage))report.bootstrapFailureStage=evidence.stage;
  if(evidence?.stage==='private_origin_gate'&&['database','tls','port','privateIpv4','resolvedPeer'].every(k=>typeof evidence.originChecks?.[k]==='boolean'))report.originChecks=Object.fromEntries(['database','tls','port','privateIpv4','resolvedPeer'].map(k=>[k,evidence.originChecks[k]]));
  if(/^[A-Z0-9_]{1,48}$/.test(evidence?.code||''))report.bootstrapFailureCode=evidence.code;
@@ -108,7 +109,11 @@ try{
  stage='hyperdrive';
  // Allow the new private service to propagate before creating the pool.
  await pause(6000);
- const createdHd=await cloud('/hyperdrive/configs','POST',{name:hdName,origin:{scheme:'postgresql',database:'mkety',user:'trading_replica_vpc',password,service_id:service},caching:{disabled:true}});
+ const createdHd=await createWhenRoutable({
+ create:()=>cloud('/hyperdrive/configs','POST',{name:hdName,origin:{scheme:'postgresql',database:'mkety',user:'trading_replica_vpc',password,service_id:service},caching:{disabled:true},origin_connection_limit:5}),
+ assertAbsent:async()=>{const list=await cloud('/hyperdrive/configs?per_page=100');if(!Array.isArray(list)||list.some(x=>x.name===hdName||x.origin?.user==='trading_replica_vpc'))throw Error('candidate appeared during registration');},
+ pause,onRetry:attempt=>console.log('Waiting for private VPC route propagation: attempt '+attempt+'/10')
+ });
  if(!hdId(createdHd?.id))throw Error('Hyperdrive creation not confirmed');
  hyperdrive=createdHd.id;
  if((createdHd.origin?.service_id??createdHd.origin?.vpc_service_id)!==service||createdHd.origin?.user!=='trading_replica_vpc')throw Error('candidate role or VPC identity mismatch');
@@ -132,7 +137,7 @@ try{
  }
  if(!report.probe?.ok||!report.probe.restrictedRole||!report.probe.fenced||!report.probe.lockVerified)throw Error('restricted Hyperdrive proof failed');
  report.ok=true;report.hyperdriveId=hyperdrive;report.serviceId=service;report.certificateId=certificate;report.stage='candidate_verified';
-}catch(e){if(e.apiCodes?.length)report.cloudflareErrorCodes=e.apiCodes;report.stage=stage;report.failure=/^(Cloudflare|Coolify) [A-Z]+ HTTP \d+$/.test(e.message)?e.message:/^[a-zA-Z ]{1,100}$/.test(e.message)?e.message:'candidate_failed';}
+}catch(e){if(e.apiCodes?.length)report.cloudflareErrorCodes=e.apiCodes;if(e.apiKind)report.cloudflareErrorKind=e.apiKind;report.stage=stage;report.failure=/^(Cloudflare|Coolify) [A-Z]+ HTTP \d+$/.test(e.message)?e.message:/^[a-zA-Z ]{1,100}$/.test(e.message)?e.message:'candidate_failed';}
 finally{
  report.roleMayExist=roleMayExist;
  try{
