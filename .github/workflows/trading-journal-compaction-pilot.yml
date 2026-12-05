@@ -32,7 +32,6 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
-          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
