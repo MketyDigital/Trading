@@ -1,0 +1,53 @@
+name: Trading Restricted Hyperdrive Binding Proof
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/trading-restricted-binding-proof.yml
+      - .github/scripts/trading_restricted_binding_proof.mjs
+permissions:
+  contents: read
+concurrency:
+  group: trading-restricted-binding-proof
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          node --check .github/scripts/trading_restricted_binding_proof.mjs
+          node --check .github/scripts/trading_replica_vpc_worker.mjs
+  proof:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+        working-directory: cloudflare-v2
+      - name: Verify candidate binding with Trading credentials only
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: node .github/scripts/trading_restricted_binding_proof.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trading-restricted-binding-proof-${{ github.run_id }}
+          path: trading-restricted-binding-proof.json
+          if-no-files-found: ignore
+          retention-days: 90
