@@ -12,7 +12,9 @@ export function privateIpv4(value){
   else if(hex){const a=parseInt(hex[1],16),b=parseInt(hex[2],16);ip=[a>>8,a&255,b>>8,b&255].join('.');}
   else return null;
  }
- return isIP(ip)===4&&/^(10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.)/.test(ip)?ip:null;
+ if(isIP(ip)!==4)return null;
+ const [a,b]=ip.split('.').map(Number);
+ return a===10||(a===192&&b===168)||(a===172&&b>=16&&b<=31)?ip:null;
 }
 export function inspectPrivateOrigin(row){
  const ip=privateIpv4(row?.ip);
