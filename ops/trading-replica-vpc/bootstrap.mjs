@@ -7,7 +7,7 @@ import {provisionReplicaRole} from './role.mjs';
 import {createServer} from 'node:http';
 const server=createServer((req,res)=>{if(req.url!=='/health'){res.writeHead(404).end();return;}res.writeHead(200,{'Content-Type':'application/json'}).end('{"ok":true}');});
 server.listen(3000,'0.0.0.0');
-let client,replica,stage='confirmation',originChecks;
+let client,replica,tlsProof,stage='confirmation',originChecks;
 try{
  if(process.env.TRADING_REPLICA_CONFIRM!=='PROVISION_TRADING_REPLICA_VPC')throw Error('confirmation missing');
  stage='database_url';
@@ -45,13 +45,22 @@ try{
  restrictedUrl.username='trading_replica_vpc';restrictedUrl.password=process.env.TRADING_REPLICA_PASSWORD;
  replica=new Client({connectionString:restrictedUrl.toString(),connectionTimeoutMillis:10000,query_timeout:10000});
  await replica.connect();
+ stage='presented_tls';
+ const socket=replica.connection?.stream;
+ const peer=socket?.getPeerCertificate?.(true);
+ if(!socket?.authorized||!peer?.raw)throw Error('actual TLS peer unavailable');
+ const presented=new X509Certificate(peer.raw);
+ const now=Date.now();
+ const issuerVerified=presented.verify(cert.publicKey)&&presented.checkIssued(cert);
+ tlsProof={authorized:socket.authorized===true,issuerVerified,protocol:socket.getProtocol(),leafValid:Date.parse(presented.validFrom)<=now&&Date.parse(presented.validTo)>now,keyType:presented.publicKey.asymmetricKeyType};
+ if(!tlsProof.issuerVerified||!tlsProof.leafValid||!['TLSv1.2','TLSv1.3'].includes(tlsProof.protocol))throw Error('presented TLS proof failed');
  await replica.query('BEGIN READ ONLY');
  const login=(await replica.query("SELECT current_user AS role,current_database() AS database,(SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()) AS ssl,active_authority,authority_epoch,writes_fenced FROM trading_storage.authority_control WHERE singleton_id=1")).rows[0];
  if(login?.role!=='trading_replica_vpc'||login.database!=='mkety'||login.ssl!==true||login.active_authority!=='d1'||Number(login.authority_epoch)!==1||login.writes_fenced!==true)throw Error('restricted login proof failed');
  await replica.query('ROLLBACK');await replica.end();replica=null;
  // This transport record is read only by the protected runner; CA is a
  // public certificate, never a private key. The runner never prints it.
- console.log('TRADING_REPLICA_BOOTSTRAP_OK='+JSON.stringify({proof,ip:origin.ip,port:5432,ca}));
+ console.log('TRADING_REPLICA_BOOTSTRAP_OK='+JSON.stringify({proof,ip:origin.ip,port:5432,ca,tlsProof}));
 }catch(e){
  const message=String(e?.message||'');
  const knownCodes=new Set(['ENOENT','EACCES','EISDIR','ENOTFOUND','EAI_AGAIN','ECONNREFUSED','ECONNRESET','ETIMEDOUT','CERT_HAS_EXPIRED','SELF_SIGNED_CERT_IN_CHAIN','UNABLE_TO_VERIFY_LEAF_SIGNATURE','UNABLE_TO_GET_ISSUER_CERT_LOCALLY','ERR_OSSL_PEM_NO_START_LINE','ERR_TLS_CERT_ALTNAME_INVALID']);
