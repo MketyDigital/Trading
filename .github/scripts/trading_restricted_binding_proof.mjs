@@ -21,6 +21,7 @@ try{
  const candidates=list.filter(x=>x.name==='mkety-trading-replica-vpc');
  if(candidates.length!==1)throw Error('candidate absent or ambiguous');
  const hd=candidates[0];
+ if(process.env.EXPECTED_TRADING_HYPERDRIVE_ID&&hd.id!==process.env.EXPECTED_TRADING_HYPERDRIVE_ID)throw Error('candidate differs from reviewed production binding');
  candidate=hd;
  if(!/^[a-f0-9]{32}$/i.test(hd.id||'')||hd.origin?.database!=='mkety'||hd.origin?.user!=='trading_replica_vpc'||! /^[a-f0-9-]{36}$/i.test(hd.origin?.service_id??hd.origin?.vpc_service_id??'')||hd.origin?.access_client_id||hd.caching?.disabled!==true)throw Error('candidate identity mismatch');
  const sub=await api('/workers/subdomain');

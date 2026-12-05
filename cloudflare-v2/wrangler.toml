@@ -46,7 +46,7 @@ migrations_dir = "db/d1-migrations"
 
 [[hyperdrive]]
 binding = "TRADING_PG"
-id = "87de630bb6674c65bae35fcbb0d30532"
+id = "23f3d235f6ee4582924d666cf03baa8c"
 
 [[containers]]
 class_name = "MtprotoContainerRuntime"
