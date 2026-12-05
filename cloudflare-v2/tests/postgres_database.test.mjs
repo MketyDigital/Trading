@@ -35,3 +35,31 @@ test('Postgres transaction rolls back and preserves the original callback error'
 test('Postgres database refuses missing Hyperdrive credentials', async () => {
   await assert.rejects(() => createPostgresTradingDatabase({}), /TRADING_PG/);
 });
+
+test('lazy passive session does not connect or end an unused client', async () => {
+  const db = await createPostgresTradingDatabase({ connectionString: 'postgres://dedicated' }, { ClientClass: FakeClient, lazy: true });
+  assert.deepEqual(db.client.calls, []);
+  await db.close();
+  assert.deepEqual(db.client.calls, []);
+});
+
+test('lazy session connects once on actual SQL and closes normally', async () => {
+  const db = await createPostgresTradingDatabase({ connectionString: 'postgres://dedicated' }, { ClientClass: FakeClient, lazy: true });
+  await db.query('SELECT 1');
+  await db.query('SELECT 2');
+  await db.close();
+  assert.deepEqual(db.client.calls, ['connect', ['SELECT 1', []], ['SELECT 2', []], 'end']);
+});
+
+test('failed lazy connection closes the client once and preserves SQLSTATE', async () => {
+  const original = Object.assign(new Error('connection failed'), { code: '08006' });
+  class BrokenClient extends FakeClient {
+    async connect() { this.calls.push('connect'); throw original; }
+    async end() { this.calls.push('end'); throw new Error('cleanup failed'); }
+  }
+  const db = await createPostgresTradingDatabase({ connectionString: 'postgres://dedicated' }, { ClientClass: BrokenClient, lazy: true });
+  await assert.rejects(() => db.query('SELECT 1'), error => error === original);
+  await db.close();
+  assert.deepEqual(db.client.calls, ['connect', 'end']);
+  await assert.rejects(() => db.query('SELECT 2'), /session is closed/);
+});

@@ -125,3 +125,22 @@ test('connection failure classifications use only fixed suffixes',()=>{
  }
  assert.equal(safeReplicationErrorCode({code:'08006',message:'private unknown failure with secret'}),'PG_SQLSTATE_08006');
 });
+
+test('empty D1 passive replay never opens a Hyperdrive connection', async () => {
+ const setup=makeRuntime();
+ let connections=0,closures=0;
+ class UnusedClient {
+  async connect(){connections++;throw Error('empty replay must not connect');}
+  async query(){throw Error('empty replay must not query');}
+  async end(){closures++;}
+ }
+ try{
+  const runtime=await createTradingReplicationRuntime({DB:new LocalD1(setup.sqlite),TRADING_PG:{connectionString:'postgres://test-only.invalid'},TRADING_STORAGE_AUTHORITY:'d1'},{ClientClass:UnusedClient});
+  const result=await runtime.run();
+  assert.equal(result.ok,true);
+  assert.equal(result.applied,0);
+  await runtime.close();
+  assert.equal(connections,0);
+  assert.equal(closures,0);
+ }finally{setup.sqlite.close();}
+});
