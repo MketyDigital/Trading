@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
-import {X509Certificate,createPrivateKey,createPublicKey} from 'node:crypto';
+import {X509Certificate,createPrivateKey} from 'node:crypto';
 import {privateIpv4} from '../../ops/trading-replica-vpc/private-origin.mjs';
 
 export const PROXY_NAME='mkety-trading-replica-pgbouncer-vpc';
@@ -13,7 +13,7 @@ export function assertProxyOrigin({host,port,user,database,password}){
 export function assertOriginCertificate(pem,root,key){
  const c=new X509Certificate(pem),ca=new X509Certificate(root);
  const now=Date.now();
- if(!ca.ca||!c.verify(ca.publicKey)||!c.checkHost(PROXY_HOSTNAME,{wildcards:false})||Date.parse(c.validFrom)>now||Date.parse(c.validTo)<=now||!c.checkPrivateKey(createPrivateKey(key)))throw Error('proxy origin certificate verification failed');
+ if(!ca.ca||Date.parse(ca.validTo)<=now||Date.parse(ca.validFrom)>now||!c.verify(ca.publicKey)||!c.checkHost(PROXY_HOSTNAME,{wildcards:false})||Date.parse(c.validFrom)>now||Date.parse(c.validTo)<=now||!c.checkPrivateKey(createPrivateKey(key)))throw Error('proxy origin certificate verification failed');
 }
 export async function createProxy({cool,accountToken,project,server,environment,sha,runId,dbUrl,password,pause,state,mask=()=>{}}){
  const upstream=new URL(dbUrl),host=upstream.hostname,port=Number(upstream.port||5432);

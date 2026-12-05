@@ -151,7 +151,7 @@ try{
  if(response.ok){report.probe=await response.json();if(report.probe.ok===true)break;if(!['08006','08001','UNKNOWN'].includes(report.probe.code))break;}
  if(i<4)await pause(3000);
  }
- if(!report.probe?.ok||!report.probe.restrictedRole||!report.probe.fenced||!report.probe.lockVerified)throw Error('restricted Hyperdrive proof failed');
+ if(!report.probe?.ok||!report.probe.restrictedRole||!report.probe.readOnly||report.probe.authority!=='d1'||report.probe.epoch!==1||!report.probe.fenced||!report.probe.lockVerified)throw Error('restricted Hyperdrive proof failed');
  report.ok=true;report.hyperdriveId=hyperdrive;report.serviceId=service;report.certificateId=certificate;if(useProxy)report.proxy={appId:proxyState.proxy,originCertificateId:proxyState.originCertificate};report.stage='candidate_verified';
 }catch(e){if(e.apiCodes?.length)report.cloudflareErrorCodes=e.apiCodes;if(e.apiKind)report.cloudflareErrorKind=e.apiKind;report.stage=stage;report.failure=/^(Cloudflare|Coolify) [A-Z]+ HTTP \d+$/.test(e.message)?e.message:/^[a-zA-Z ]{1,100}$/.test(e.message)?e.message:'candidate_failed';}
 finally{
@@ -186,6 +186,7 @@ finally{
  }
  fs.rmSync(temp,{recursive:true,force:true});
  const {hyperdriveId,serviceId,certificateId,proxy,...safe}=report;
+ if(useProxy)safe.proxyVerified=proxyState.proxyVerified===true;
  console.log('Trading restricted VPC candidate result: '+JSON.stringify(safe));
  fs.writeFileSync('trading-replica-vpc-candidate.json',JSON.stringify(report,null,2)+'\n');
 }
