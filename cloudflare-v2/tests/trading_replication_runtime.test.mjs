@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { createTradingReplicationRuntime } from '../src/persistence/trading_replication_runtime.js';
+import { createTradingReplicationRuntime, safeReplicationErrorCode } from '../src/persistence/trading_replication_runtime.js';
 
 class LocalD1 {
   constructor(sqlite) { this.sqlite = sqlite; }
@@ -103,9 +103,18 @@ test('poison replication event is quarantined without advancing its checkpoint a
     const health = setup.sqlite.prepare(`SELECT source_sequence,applied_sequence,last_error_code FROM trading_replication_health`).get();
     assert.equal(health.source_sequence, 1);
     assert.equal(health.applied_sequence, 0);
-    assert.equal(health.last_error_code, 'REPLICATION_APPLY_FAILED');
+    assert.equal(health.last_error_code, 'REPLICATION_ENTITY_UNSUPPORTED');
     await runtime.close();
   } finally {
     setup.sqlite.close();
   }
+});
+
+test('replication errors retain SQLSTATE and fixed categories without leaking raw messages',()=>{
+ assert.equal(safeReplicationErrorCode({code:'23503',message:'private foreign key value'}),'PG_SQLSTATE_23503');
+ assert.equal(safeReplicationErrorCode({code:'42P01',message:'private relation'}),'PG_SQLSTATE_42P01');
+ assert.equal(safeReplicationErrorCode({code:'42501',message:'private grant'}),'PG_SQLSTATE_42501');
+ assert.equal(safeReplicationErrorCode(new Error('Passive PostgreSQL replica rejected stale or mismatched authority epoch')),'REPLICATION_TARGET_AUTHORITY_MISMATCH');
+ assert.equal(safeReplicationErrorCode(new Error('Passive PostgreSQL replica could not update delivery state')),'REPLICATION_TARGET_ROW_MISSING');
+ assert.equal(safeReplicationErrorCode({code:'customer-secret-123',message:'secret'}),'REPLICATION_APPLY_FAILED');
 });

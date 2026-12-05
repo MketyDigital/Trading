@@ -28,6 +28,7 @@ async function applyRuntimeControl(event,{targetAuthority,postgresDatabase}={}){
 export async function applyTradingReplicationEvent(event,options={}){
  const handlers={
   trade_state_group:applyTradingTradeStateReplicationEvent,
+  trade_state_broker_observation:applyTradingTradeStateReplicationEvent,
   trading_event:applyTradingIngestReplicationEvent,
   trading_event_revision:applyTradingIngestReplicationEvent,
   trading_interpretation:applyTradingIngestReplicationEvent,
