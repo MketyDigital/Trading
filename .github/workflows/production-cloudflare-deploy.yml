@@ -186,7 +186,7 @@ jobs:
           }
           if (value(hyperdrive, 'binding') !== 'TRADING_PG') throw new Error('Production Hyperdrive binding TRADING_PG is missing');
           const hyperdriveId = value(hyperdrive, 'id');
-          if (!/^[0-9a-f]{32}$/i.test(hyperdriveId || '')) throw new Error('Production Hyperdrive resource id is invalid');
+          if (hyperdriveId !== '23f3d235f6ee4582924d666cf03baa8c') throw new Error('Production Hyperdrive differs from the reviewed restricted candidate');
           requireVar('TRADING_STORAGE_RUNTIME_ENABLED', 'true');
           requireVar('TRADING_STORAGE_AUTHORITY', 'd1');
           requireVar('TRADING_STORAGE_AUTHORITY_EPOCH', '1');
@@ -209,12 +209,33 @@ jobs:
             getResource(`hyperdrive/configs/${hyperdriveId}`),
           ]);
           if (d1Resource?.name !== 'trading-staging') throw new Error('Production D1 binding does not resolve to the existing Trading D1');
-          if (hyperdriveResource?.name !== 'mkety-production-db' || hyperdriveResource?.origin?.database !== 'mkety'
-            || typeof hyperdriveResource?.origin?.access_client_id !== 'string' || !hyperdriveResource.origin.access_client_id) {
-            throw new Error('Production Hyperdrive binding does not resolve to the verified private mkety route');
+          if (hyperdriveResource?.id !== hyperdriveId || hyperdriveResource.name !== 'mkety-trading-replica-vpc'
+            || hyperdriveResource.origin?.database !== 'mkety' || hyperdriveResource.origin?.user !== 'trading_replica_vpc'
+            || (hyperdriveResource.origin?.service_id ?? hyperdriveResource.origin?.vpc_service_id) !== '01a2482b-0942-7df0-a9f6-e27fe9e1f308'
+            || hyperdriveResource.origin?.access_client_id || hyperdriveResource.caching?.disabled !== true) {
+            throw new Error('Production Hyperdrive does not resolve to the reviewed restricted private VPC route');
           }
-          console.log('Production storage bindings resolve to the existing Trading D1 and private mkety Hyperdrive resources; IDs and credentials withheld.');
+          const current = await getResource('workers/scripts/' + process.env.TRADING_WORKER_SCRIPT_NAME + '/settings');
+          if (!Array.isArray(current?.bindings)) throw new Error('Existing Worker binding inventory unavailable');
+          const deployed = current.bindings.filter(b => b.name === 'TRADING_PG' && b.type === 'hyperdrive');
+          if (deployed.length !== 1) throw new Error('Existing production Hyperdrive binding missing or ambiguous');
+          const currentId = deployed[0].id;
+          if (![hyperdriveId, '87de630bb6674c65bae35fcbb0d30532'].includes(currentId)) throw new Error('Unexpected live Hyperdrive binding; refuse replacement');
+          if (currentId !== hyperdriveId) {
+            // One-time migration gate. Verify actual SQL using Trading credentials
+            // before any subsequent production configuration or deployment step.
+            const fs = await import('node:fs');
+            fs.appendFileSync(process.env.GITHUB_ENV, 'TRADING_RESTRICTED_BINDING_PROOF_REQUIRED=true\n');
+          }
+          console.log('Production D1 and restricted VPC Hyperdrive metadata verified; IDs and credentials withheld.');
           CHECK_PRODUCTION_STORAGE_CONFIG
+
+      - name: Prove restricted binding before changing live Trading Worker
+        if: env.TRADING_RESTRICTED_BINDING_PROOF_REQUIRED == 'true'
+        working-directory: .
+        env:
+          EXPECTED_TRADING_HYPERDRIVE_ID: '23f3d235f6ee4582924d666cf03baa8c'
+        run: node .github/scripts/trading_restricted_binding_proof.mjs
 
       - name: Configure Cloudflare for SaaS white-label foundation
         shell: bash
