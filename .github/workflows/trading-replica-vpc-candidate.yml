@@ -1,0 +1,84 @@
+name: Trading Restricted PostgreSQL VPC Candidate
+on:
+  pull_request:
+    paths:
+      - ops/trading-replica-vpc/**
+      - .github/scripts/trading_replica_vpc*
+      - .github/workflows/trading-replica-vpc-candidate.yml
+  push:
+    branches: [main]
+    paths:
+      - ops/trading-replica-vpc/**
+      - .github/scripts/trading_replica_vpc*
+      - .github/workflows/trading-replica-vpc-candidate.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: trading-replica-vpc-candidate
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: trading_ci
+          POSTGRES_PASSWORD: trading_ci_only
+          POSTGRES_DB: trading_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U trading_ci -d trading_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+        working-directory: cloudflare-v2
+      - run: node --test .github/scripts/trading_replica_vpc_role.test.mjs
+        env:
+          TRADING_REPLICA_TEST_URL: postgresql://trading_ci:trading_ci_only@127.0.0.1:5432/trading_ci
+      - run: |
+          node --check .github/scripts/trading_replica_vpc_candidate.mjs
+          node --check .github/scripts/trading_replica_vpc_worker.mjs
+          node --check ops/trading-replica-vpc/bootstrap.mjs
+  candidate:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 15
+    env:
+      OCI_COOLIFY_URL: ${{ secrets.OCI_COOLIFY_URL }}
+      OCI_COOLIFY_TOKEN: ${{ secrets.OCI_COOLIFY_TOKEN }}
+      TRADING_PG_STAGING_DATABASE_URL: ${{ secrets.TRADING_PG_STAGING_DATABASE_URL }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+        working-directory: cloudflare-v2
+      - name: Prepare and verify isolated restricted candidate
+        run: node .github/scripts/trading_replica_vpc_candidate.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trading-replica-vpc-candidate-${{ github.run_id }}
+          path: trading-replica-vpc-candidate.json
+          if-no-files-found: ignore
+          retention-days: 90
