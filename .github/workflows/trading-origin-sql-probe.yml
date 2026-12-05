@@ -1,0 +1,42 @@
+name: Trading Private Origin SQL Proof
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/trading-origin-sql-probe.yml
+      - .github/scripts/trading_origin_sql_probe.mjs
+permissions:
+  contents: read
+concurrency:
+  group: trading-coolify-postgres-staging
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 15
+    env:
+      OCI_COOLIFY_URL: ${{ secrets.OCI_COOLIFY_URL }}
+      OCI_COOLIFY_TOKEN: ${{ secrets.OCI_COOLIFY_TOKEN }}
+      TRADING_PG_STAGING_DATABASE_URL: ${{ secrets.TRADING_PG_STAGING_DATABASE_URL }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify actual private SQL connectivity and Hyperdrive pool metrics
+        run: node .github/scripts/trading_origin_sql_probe.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trading-origin-sql-probe-${{ github.run_id }}
+          path: trading-origin-sql-probe.json
+          if-no-files-found: ignore
+          retention-days: 90
