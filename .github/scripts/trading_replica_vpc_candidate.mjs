@@ -63,6 +63,7 @@ try{
  if(failure){let evidence;try{evidence=JSON.parse(failure.slice('TRADING_REPLICA_BOOTSTRAP_FAILED='.length));}catch{}
  const stages=new Set(['confirmation','database_url','ca_read','ca_validate','client_config','connect','private_origin_query','private_origin_gate','role_inventory','role_provision']);
  if(stages.has(evidence?.stage))report.bootstrapFailureStage=evidence.stage;
+ if(evidence?.stage==='private_origin_gate'&&['database','tls','port','privateIpv4'].every(k=>typeof evidence.originChecks?.[k]==='boolean'))report.originChecks=Object.fromEntries(['database','tls','port','privateIpv4'].map(k=>[k,evidence.originChecks[k]]));
  if(/^[A-Z0-9_]{1,48}$/.test(evidence?.code||''))report.bootstrapFailureCode=evidence.code;
  if(/^Replica role provisioning failed at [a-z_]+ \([A-Z0-9_]+\)$/.test(evidence?.reason||''))report.roleFailure=evidence.reason;
  throw Error('role bootstrap failed');}

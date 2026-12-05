@@ -1,12 +1,12 @@
 import {readFile} from 'node:fs/promises';
 import {X509Certificate} from 'node:crypto';
-import {isIP} from 'node:net';
+import {inspectPrivateOrigin} from './private-origin.mjs';
 import {Client} from 'pg';
 import {provisionReplicaRole} from './role.mjs';
 import {createServer} from 'node:http';
 const server=createServer((req,res)=>{if(req.url!=='/health'){res.writeHead(404).end();return;}res.writeHead(200,{'Content-Type':'application/json'}).end('{"ok":true}');});
 server.listen(3000,'0.0.0.0');
-let client,stage='confirmation';
+let client,stage='confirmation',originChecks;
 try{
  if(process.env.TRADING_REPLICA_CONFIRM!=='PROVISION_TRADING_REPLICA_VPC')throw Error('confirmation missing');
  stage='database_url';
@@ -25,7 +25,9 @@ try{
  stage='private_origin_query';
  const row=(await client.query("SELECT host(inet_server_addr()) AS ip,inet_server_port() AS port,current_database() AS database,(SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()) AS ssl")).rows[0];
  stage='private_origin_gate';
- if(row?.database!=='mkety'||row.ssl!==true||row.port!==5432||isIP(row.ip)!==4||!(/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(row.ip)))throw Error('private TLS origin not verified');
+ const origin=inspectPrivateOrigin(row);
+ originChecks=origin.checks;
+ if(!origin.ok)throw Error('private TLS origin not verified');
  stage='role_inventory';
  const inventory=(await client.query("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='trading_replica_vpc') AS existing")).rows[0];
  if(inventory?.existing!==false)throw Error('existing replica role or role inventory unavailable');
@@ -33,11 +35,11 @@ try{
  const proof=await provisionReplicaRole(client,{password:process.env.TRADING_REPLICA_PASSWORD,expectedDatabase:'mkety'});
  // This transport record is read only by the protected runner; CA is a
  // public certificate, never a private key. The runner never prints it.
- console.log('TRADING_REPLICA_BOOTSTRAP_OK='+JSON.stringify({proof,ip:row.ip,port:row.port,ca}));
+ console.log('TRADING_REPLICA_BOOTSTRAP_OK='+JSON.stringify({proof,ip:origin.ip,port:5432,ca}));
 }catch(e){
  const message=String(e?.message||'');
  const knownCodes=new Set(['ENOENT','EACCES','EISDIR','ENOTFOUND','EAI_AGAIN','ECONNREFUSED','ECONNRESET','ETIMEDOUT','CERT_HAS_EXPIRED','SELF_SIGNED_CERT_IN_CHAIN','UNABLE_TO_VERIFY_LEAF_SIGNATURE','UNABLE_TO_GET_ISSUER_CERT_LOCALLY','ERR_OSSL_PEM_NO_START_LINE','ERR_TLS_CERT_ALTNAME_INVALID']);
  const rawCode=String(e?.code||'');
  const code=/^[0-9A-Z]{5}$/.test(rawCode)||knownCodes.has(rawCode)?rawCode:'SAFETY_GATE';
- console.log('TRADING_REPLICA_BOOTSTRAP_FAILED='+JSON.stringify({stage,code,reason:/^Replica role provisioning failed at [a-z_]+ \([A-Z0-9_]+\)$/.test(message)?message:'bootstrap_safety_gate'}));
+ console.log('TRADING_REPLICA_BOOTSTRAP_FAILED='+JSON.stringify({stage,code,originChecks,reason:/^Replica role provisioning failed at [a-z_]+ \([A-Z0-9_]+\)$/.test(message)?message:'bootstrap_safety_gate'}));
 }finally{await client?.end().catch(()=>{});}
