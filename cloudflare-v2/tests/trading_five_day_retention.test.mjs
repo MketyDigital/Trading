@@ -22,13 +22,13 @@ function fixture(){
  return db;
 }
 const run=db=>Object.fromEntries(RETENTION_STEPS.map(step=>[step.table,Number(db.prepare(historyMutationSql(step)).run({'?1':cutoff,'?2':0,'?3':9999}).changes)]));
-test('five-day cleanup protects all live state, unresolved delivery, recent revisions and credentials',()=>{const db=fixture();try{
+test('zero diagnostic retention protects live state, unresolved deliveries and terminal broker identity',()=>{const db=fixture();try{
  assert.deepEqual(run(db),Object.fromEntries(RETENTION_STEPS.map(x=>[x.table,0])));
  db.prepare("INSERT INTO trading_replication_checkpoints VALUES(?,'d1_to_postgres',1,500,?)").run(RETIRED_HISTORY_CONSUMER,recent);
  for(const step of RETENTION_STEPS)assert.equal(typeof db.prepare(historyCandidateSql(step)).get({'?1':cutoff,'?2':0,'?3':9999}).n,'number');
- const changed=run(db);assert.deepEqual(changed,{operation_journal:1,position_groups:1,trading_events:1,trading_event_revisions:1,destination_deliveries:1});
- assert.equal(db.prepare("SELECT COUNT(*) n FROM position_legs WHERE id='l-old'").get().n,0);
- assert.equal(db.prepare("SELECT COUNT(*) n FROM position_groups").get().n,3);
+ const changed=run(db);assert.deepEqual(changed,{operation_journal:3,trading_events:1,trading_event_revisions:1,destination_deliveries:1});
+ assert.equal(db.prepare("SELECT COUNT(*) n FROM position_legs WHERE id='l-old'").get().n,1);
+ assert.equal(db.prepare("SELECT COUNT(*) n FROM position_groups").get().n,4);
  const oldRow=db.prepare("SELECT raw_text,structured_payload,processing_status,external_event_id FROM trading_events WHERE id='old'").get();assert.equal(oldRow.raw_text,null);assert.equal(oldRow.structured_payload,'{}');assert.equal(oldRow.processing_status,'RETIRED');assert.equal(oldRow.external_event_id,'old');
  assert.equal(db.prepare("SELECT COUNT(*) n FROM trading_events WHERE processing_status='READY' AND raw_text IS NOT NULL").get().n,5);
  assert.equal(db.prepare("SELECT request_payload FROM destination_deliveries WHERE id='d-old'").get().request_payload,null);
