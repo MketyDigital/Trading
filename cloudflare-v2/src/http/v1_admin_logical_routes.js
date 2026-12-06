@@ -77,10 +77,10 @@ async function listLogicalRoutes(supabase, workspaceId, persistenceRuntime = nul
   return groupLogicalRoutes(data || []);
 }
 
-async function validateAuthorityObjects(supabase, authorization, sourceConnectionId, destinationId, selectedFeedIds, persistenceRuntime = null) {
+async function validateAuthorityObjects(supabase, authorization, sourceConnectionId, destinationId, selectedFeedIds, persistenceRuntime = null, retainedFeedIds = []) {
   const workspaceId = String(authorization.workspace.id);
   if (persistenceRuntime) {
-    const result = await persistenceRuntime.routes.validateAuthority(workspaceId, sourceConnectionId, destinationId, selectedFeedIds);
+    const result = await persistenceRuntime.routes.validateAuthority(workspaceId, sourceConnectionId, destinationId, selectedFeedIds, retainedFeedIds);
     if (!result.ok) return { ok: false, status: result.reason === 'SOURCE_NOT_FOUND' || result.reason === 'DESTINATION_NOT_FOUND' ? 404 : 400, reason: result.reason };
     if (isAccessCodeProvisionedWorkspace(authorization) && !canUseDestinationType(authorization, result.destinationType)) return { ok: false, status: 403, reason: 'TRADING_ENTITLEMENT_REQUIRED' };
     return { ok: true };
@@ -99,13 +99,12 @@ async function validateAuthorityObjects(supabase, authorization, sourceConnectio
 
   if (selectedFeedIds.length) {
     const { data: feeds, error } = await supabase.from('source_feeds')
-      .select('id')
+      .select('id,is_active')
       .eq('workspace_id', workspaceId)
       .eq('source_connection_id', sourceConnectionId)
-      .eq('is_active', true)
       .in('id', selectedFeedIds);
     if (error) throw new Error('SOURCE_FEED_LOOKUP_FAILED');
-    const found = new Set((feeds || []).map((row) => text(row.id)));
+    const found = new Set((feeds || []).filter(row => row.is_active === true || retainedFeedIds.includes(text(row.id))).map((row) => text(row.id)));
     if (selectedFeedIds.some((id) => !found.has(id))) {
       return { ok: false, status: 400, reason: 'SOURCE_FEED_SELECTION_INVALID' };
     }
@@ -155,11 +154,6 @@ async function reconcileLogicalRoute(request, authorization, supabase, persisten
   const priority = Number(body.priority ?? 100);
   if (!Number.isFinite(priority)) return json({ ok: false, reason: 'ROUTE_PRIORITY_INVALID' }, 400);
 
-  let authority;
-  try { authority = await validateAuthorityObjects(supabase, authorization, sourceConnectionId, destinationId, selectedFeedIds, persistenceRuntime); }
-  catch { return json({ ok: false, reason: 'LOGICAL_ROUTE_AUTHORITY_LOOKUP_FAILED' }, 503); }
-  if (!authority.ok) return json({ ok: false, reason: authority.reason }, authority.status);
-
   let previousPairRows;
   try { previousPairRows = await readRoutePair(supabase, workspaceId, previousSourceConnectionId, previousDestinationId, persistenceRuntime); }
   catch { return json({ ok: false, reason: 'LOGICAL_ROUTE_READ_FAILED' }, 503); }
@@ -177,6 +171,15 @@ async function reconcileLogicalRoute(request, authorization, supabase, persisten
   if (previousRouteIds.length && !scope.editingRows.length) {
     return json({ ok: false, reason: 'LOGICAL_ROUTE_NOT_FOUND' }, 404);
   }
+
+  // A disabled feed may remain on the exact same route only. It cannot be newly
+  // selected or moved to a different source/destination. Derive this exception
+  // exclusively from workspace-scoped existing rows, never from client input.
+  const retainedFeedIds = moving ? [] : scope.editingRows.map(row => text(row.source_feed_id ?? row.sourceFeedId)).filter(Boolean);
+  let authority;
+  try { authority = await validateAuthorityObjects(supabase, authorization, sourceConnectionId, destinationId, selectedFeedIds, persistenceRuntime, retainedFeedIds); }
+  catch { return json({ ok: false, reason: 'LOGICAL_ROUTE_AUTHORITY_LOOKUP_FAILED' }, 503); }
+  if (!authority.ok) return json({ ok: false, reason: authority.reason }, authority.status);
 
   if (!previousRouteIds.length && !moving) {
     if (mode === 'all' && previousPairRows.length) {
@@ -233,6 +236,14 @@ async function reconcileLogicalRoute(request, authorization, supabase, persisten
   }
 
   for (const item of plan.updates) {
+    const before = scope.editingRows.find(row => text(row.id) === item.id);
+    if (before && text(before.source_connection_id) === text(item.patch.source_connection_id)
+      && text(before.destination_id) === text(item.patch.destination_id)
+      && text(before.source_feed_id) === text(item.patch.source_feed_id)
+      && text(before.route_name) === text(item.patch.route_name)
+      && Number(before.priority ?? 100) === item.patch.priority
+      && (before.is_active !== false) === item.patch.is_active
+      && sameFilters(before.filters, item.patch.filters)) continue;
     try { if (persistenceRuntime) await persistenceRuntime.routes.update(workspaceId, item.id, item.patch); else { const { error } = await supabase.from('source_destination_routes').update({ ...item.patch, updated_at: new Date().toISOString() }).eq('workspace_id', workspaceId).eq('id', item.id); if (error) throw error; } }
     catch { return json({ ok: false, reason: 'LOGICAL_ROUTE_RECONCILE_FAILED' }, 503); }
   }
