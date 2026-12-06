@@ -199,3 +199,27 @@ test('deleting a logical route removes every underlying selected-feed row togeth
   assert.equal(response.status, 200);
   assert.equal(supabase.tables.source_destination_routes.length, 0);
 });
+
+test('existing disabled feed can remain on its exact route but cannot be newly selected', async () => {
+  const supabase = makeSupabase();
+  supabase.tables.source_feeds[0].is_active = false;
+  const call = body => handleV1AdminLogicalRoutesRequest(jsonRequest(body), {}, {supabaseFactory:async()=>supabase,authorizeFn:async()=>authorization()});
+  const body = {sourceConnectionId:'source-main',destinationId:'dest-mt5',mode:'selective',selectedFeedIds:['feed-a'],routeName:'Gold edited',priority:10,filters:{allowedCanonicalSymbols:['XAUUSD']},enabled:true};
+  const denied = await call(body);
+  assert.equal(denied.status,400);
+  assert.equal((await denied.json()).reason,'SOURCE_FEED_SELECTION_INVALID');
+  const edited = await call({...body,previousRouteIds:['route-gold']});
+  assert.equal(edited.status,200);
+  assert.equal(supabase.tables.source_destination_routes.find(x=>x.id==='route-gold').source_feed_id,'feed-a');
+  assert.equal(supabase.tables.source_destination_routes.find(x=>x.id==='route-gold').route_name,'Gold edited');
+  const unchanged = await call({...body,previousRouteIds:['route-gold']});
+  assert.equal(unchanged.status,200);
+  assert.equal(supabase.tables.source_destination_routes.length,2);
+});
+test('saving an unchanged logical route does not issue a mutation', async()=>{
+ const supabase=makeSupabase();
+ const before=JSON.stringify(supabase.tables.source_destination_routes);
+ const response=await handleV1AdminLogicalRoutesRequest(jsonRequest({sourceConnectionId:'source-main',destinationId:'dest-mt5',previousRouteIds:['route-gold'],mode:'selective',selectedFeedIds:['feed-a'],routeName:'Gold only',priority:10,filters:{allowedCanonicalSymbols:['XAUUSD']},enabled:true}),{},{supabaseFactory:async()=>supabase,authorizeFn:async()=>authorization()});
+ assert.equal(response.status,200);
+ assert.equal(JSON.stringify(supabase.tables.source_destination_routes),before);
+});
