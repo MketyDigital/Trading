@@ -23,9 +23,16 @@ export async function prepareTradingStandbyTarget(client,{expectedDatabase='mket
   if(current?.rolname!==role||!current.rolcanlogin||['rolsuper','rolcreatedb','rolcreaterole','rolreplication','rolbypassrls','rolinherit'].some(x=>current[x]!==false))throw Error('Restricted replica role mismatch');
   const forbidden=(await client.query("SELECT has_column_privilege($1,'trading_storage.authority_control','active_authority','UPDATE') OR has_column_privilege($1,'trading_storage.authority_control','authority_epoch','UPDATE') OR has_column_privilege($1,'trading_storage.authority_control','writes_fenced','UPDATE') AS promotion,has_schema_privilege($1,'public','CREATE') AS public_create,EXISTS(SELECT 1 FROM pg_auth_members WHERE member=(SELECT oid FROM pg_roles WHERE rolname=$1)) AS memberships",[role])).rows[0];
   if(!forbidden||Object.values(forbidden).some(x=>x!==false))throw Error('Unexpected replica privilege');
+  const outside=(await client.query(`SELECT
+   EXISTS(SELECT 1 FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname<>'information_schema' AND has_schema_privilege($1,n.oid,'CREATE')) AS schema_create,
+   EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema','trading_storage') AND n.nspname NOT LIKE 'pg_%' AND c.relkind IN ('r','p','v','m','f','S') AND has_schema_privilege($1,n.oid,'USAGE') AND CASE WHEN c.relkind='S' THEN has_sequence_privilege($1,c.oid,'USAGE,SELECT,UPDATE') ELSE has_table_privilege($1,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege($1,c.oid,'SELECT,INSERT,UPDATE,REFERENCES') END) AS external_data,
+   EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema','trading_storage') AND n.nspname NOT LIKE 'pg_%' AND p.prosecdef AND has_schema_privilege($1,n.oid,'USAGE') AND has_function_privilege($1,p.oid,'EXECUTE')) AS external_definer
+  `,[role])).rows[0];
+  if(!outside||Object.values(outside).some(x=>x!==false))throw Error('Replica isolation gate');
   // Create new objects as the isolated Trading owner, not as a shared admin.
   await client.query('SET LOCAL ROLE trading_owner');
   for(const ddl of postgresDirtyCaptureDDL())await client.query(ddl);
+  await client.query('REVOKE ALL ON FUNCTION trading_storage.mark_standby_dirty() FROM PUBLIC');
   for(const name of extra)await client.query('GRANT SELECT,INSERT,UPDATE,DELETE ON trading_storage.'+ident(name)+' TO '+ident(role));
   // Diagnostic logs are explicitly disposable; do not propagate the old
   // PostgreSQL copies into the clean primary or the future standby.
