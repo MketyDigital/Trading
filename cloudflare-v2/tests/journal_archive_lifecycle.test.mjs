@@ -5,7 +5,7 @@ const row={direction:'d1_to_postgres',authorityEpoch:1,sequence:1,idempotencyKey
 function setup(){
  const objects=new Map(),records=new Map(),calls={puts:0,gets:0};
  const bucket={async put(k,b,o){calls.puts++;assert.equal(o.onlyIf.etagDoesNotMatch,'*');if(!objects.has(k))objects.set(k,Buffer.from(b));},async get(k){calls.gets++;const b=objects.get(k);return b?{size:b.length,arrayBuffer:async()=>b}:null;}};
- const manifests={find:async k=>records.get(k),recordVerified:async m=>{records.set(m.key,m);}};
+ const manifests={reserve:async()=>true,find:async k=>records.get(k),recordVerified:async m=>{records.set(m.key,m);}};
  return {objects,records,calls,bucket,manifests,rows:[row],epoch:1,checkpoint:1};
 }
 test('one batch uses one upload and one verification read, completed retries use neither',async()=>{
@@ -30,3 +30,5 @@ test('corruption and unacknowledged sequences never produce verified manifests',
  assert.equal(x.records.size,0);
  const y=setup();y.checkpoint=0;await assert.rejects(()=>archiveAcknowledgedBatch(y));assert.deepEqual(y.calls,{puts:0,gets:0});
 });
+
+test('exhausted daily budget prevents R2 requests',async()=>{const x=setup();x.manifests.reserve=async()=>false;await assert.rejects(()=>archiveAcknowledgedBatch(x),/budget exhausted/);assert.deepEqual(x.calls,{puts:0,gets:0});});
