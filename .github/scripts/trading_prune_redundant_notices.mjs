@@ -1,4 +1,4 @@
-import { REDUNDANT_NOTICE_SQL } from '../../cloudflare-v2/src/operations/operation_retention_policy.js';
+import { REDUNDANT_NOTICE_SQL, AGED_DIAGNOSTIC_SQL, AGED_NO_ACTION_SQL } from '../../cloudflare-v2/src/operations/operation_retention_policy.js';
 const account=process.env.CLOUDFLARE_ACCOUNT_ID,token=process.env.CLOUDFLARE_API_TOKEN,id='4f00d59a-3d90-4146-832d-36230d5648bb';
 if(!/^[a-f0-9]{32}$/i.test(account||'')||!token)throw Error('Trading D1 credentials unavailable');
 const endpoint='https://api.cloudflare.com/client/v4/accounts/'+account+'/d1/database/'+id;
@@ -20,7 +20,10 @@ const apply=process.env.TRADING_NOTICE_PRUNE_MODE==='apply';
 const cutoff=new Date(Date.now()-7*86400000).toISOString();
 const high=Number((await call('SELECT COALESCE(MAX(rowid),0) AS high FROM operation_journal')).results[0]?.high);
 if(!Number.isSafeInteger(high)||high<0)throw Error('Invalid rowid watermark');
-const predicate=REDUNDANT_NOTICE_SQL+" AND observed_at<? AND EXISTS(SELECT 1 FROM trading_events e WHERE e.id=operation_journal.trading_event_id AND e.workspace_id=operation_journal.workspace_id)";
+const settled=`EXISTS(SELECT 1 FROM trading_events e WHERE e.id=operation_journal.trading_event_id AND e.workspace_id=operation_journal.workspace_id AND e.processing_status IN ('READY','MANAGEMENT','NO_ACTION'))
+ AND NOT EXISTS(SELECT 1 FROM destination_deliveries d WHERE d.workspace_id=operation_journal.workspace_id AND d.trading_event_id=operation_journal.trading_event_id AND (d.status NOT IN ('SUCCEEDED','FAILED') OR COALESCE(d.failure_class,'')='STATE_BINDING_PENDING'))
+ AND NOT EXISTS(SELECT 1 FROM position_groups g JOIN position_legs l ON l.position_group_id=g.id WHERE g.workspace_id=operation_journal.workspace_id AND l.status NOT IN ('CLOSED','CANCELLED','FAILED','SUPERSEDED') AND (g.source_event_id=operation_journal.trading_event_id OR EXISTS(SELECT 1 FROM json_each(g.source_event_ids) WHERE value=operation_journal.trading_event_id)))`;
+const predicate="("+REDUNDANT_NOTICE_SQL+" OR ((("+AGED_DIAGNOSTIC_SQL+") OR ("+AGED_NO_ACTION_SQL+")) AND ("+settled+")))"+" AND observed_at<? AND EXISTS(SELECT 1 FROM trading_events e WHERE e.id=operation_journal.trading_event_id AND e.workspace_id=operation_journal.workspace_id)";
 const report={mode:apply?'apply':'preview',cutoff,high,examined:0,eligible:0,removed:0,before:identity.file_size};
 let cursor=0;
 for(let page=0;cursor<high&&page<200;page++){
