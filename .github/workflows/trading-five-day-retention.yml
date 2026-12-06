@@ -1,4 +1,4 @@
-name: Trading Five Day Retention
+name: Trading Minimal Retention
 on:
   workflow_run:
     workflows: [Production Cloudflare Deploy]
