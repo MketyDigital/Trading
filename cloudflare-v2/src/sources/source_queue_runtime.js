@@ -30,6 +30,7 @@ const TRANSIENT_COMPLETION_CORRELATION_REASONS = new Set([
 ]);
 
 function shouldRetryOrchestration(result = {}) {
+  if(result?.ok===true && result?.duplicate===true && result?.retired===true)return false;
   if (result?.duplicate === true && result?.recoveryReady !== true) return true;
   if (result?.simulation?.status === 'BLOCKED') return true;
 
