@@ -19,17 +19,23 @@ jobs:
         shell: bash
         run: |
           set -u
-          for resolver in 1.1.1.1 8.8.8.8; do
-            for type in A AAAA; do
-              echo "DNS resolver=$resolver type=$type"
-              dig +time=3 +tries=1 @"$resolver" trade.mkety.com "$type" +noall +answer +comments || true
+          for host in trade.mkety.com copier.starpipsforex.com trading-customers.mkety.com; do
+            for resolver in 1.1.1.1 8.8.8.8; do
+              for type in A AAAA CNAME; do
+                echo "DNS host=$host resolver=$resolver type=$type"
+                dig +time=2 +tries=1 @"$resolver" "$host" "$type" +noall +answer +comments || true
+              done
             done
           done
-          for path in / /api/v1/health; do
-            for family in -4 -6; do
-              echo "HTTPS family=$family path=$path"
-              curl "$family" --connect-timeout 5 --max-time 15 -sS -o /dev/null -w 'http=%{http_code} dns=%{time_namelookup} tls=%{time_appconnect} first_byte=%{time_starttransfer} total=%{time_total}\n' "https://trade.mkety.com$path" || true
+          for host in trade.mkety.com copier.starpipsforex.com; do
+            for path in / /api/v1/health; do
+              for family in -4 -6; do
+                echo "HTTPS host=$host family=$family path=$path"
+                curl "$family" --connect-timeout 5 --max-time 10 -sS -o /dev/null -w 'http=%{http_code} dns=%{time_namelookup} tls=%{time_appconnect} first_byte=%{time_starttransfer} total=%{time_total}\n' "https://$host$path" || true
+              done
             done
+            echo "TLS host=$host"
+            timeout 10 openssl s_client -connect "$host:443" -servername "$host" -verify_hostname "$host" -verify_return_error </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates -ext subjectAltName || true
           done
       - name: Verify exact Trading hostname mapping read-only
         shell: bash
@@ -40,6 +46,10 @@ jobs:
           const zones=await get('/zones?name=mkety.com&status=active');
           if(Array.isArray(zones)&&zones.length===1){const z=zones[0];const records=await get('/zones/'+z.id+'/dns_records?name=trade.mkety.com');
           console.log('TRADING_DNS='+JSON.stringify(records?.map(x=>({type:x.type,proxied:x.proxied,ttl:x.ttl}))||[]));
+          const custom=await get('/zones/'+z.id+'/custom_hostnames?hostname=copier.starpipsforex.com');
+          console.log('WORKSPACE_CUSTOM_HOSTNAME='+JSON.stringify((Array.isArray(custom)?custom:[]).map(x=>({hostname:x.hostname,status:x.status,sslStatus:x.ssl?.status,sslMethod:x.ssl?.method,sslType:x.ssl?.type,verificationErrors:x.verification_errors||[],customOriginConfigured:Boolean(x.custom_origin_server)}))));
+          const fallback=await get('/zones/'+z.id+'/custom_hostnames/fallback_origin');
+          console.log('FALLBACK_ORIGIN='+JSON.stringify(fallback?{origin:fallback.origin,status:fallback.status}:null));
           const routes=await get('/zones/'+z.id+'/workers/routes');
           console.log('TRADING_ROUTES='+JSON.stringify(routes?.filter(x=>x.pattern==='trade.mkety.com/*'||x.pattern==='*trade.mkety.com/*').map(x=>({pattern:x.pattern,script:x.script}))||[]));}
           const domains=await get('/accounts/'+account+'/workers/domains');
