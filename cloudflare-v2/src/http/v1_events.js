@@ -155,7 +155,7 @@ export async function handleV1EventsRequest(request, env = {}, {
       operationJournal = null;
     }
     const journalLifecycle = async (payload) => {
-      if (!operationJournal) return;
+      if (!operationJournal || (persistenceRuntime?.authority?.kind==='d1' && env.TRADING_PERSIST_OPERATION_LOGS==='false')) return;
       try {
         const rows = buildV1LifecycleEvidence({ sourceId, ...payload });
         await appendV1LifecycleEvidenceBestEffort(operationJournal, rows);
