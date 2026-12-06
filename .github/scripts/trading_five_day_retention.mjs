@@ -1,5 +1,5 @@
 import {RETIRED_HISTORY_CONSUMER,retiredHistoryExistsSql} from '../../cloudflare-v2/src/persistence/d1_history_retirement.js';
-import {HISTORY_DAYS,RETENTION_STEPS,historyMutationSql,historyCandidateSql} from '../../cloudflare-v2/src/persistence/trading_five_day_retention.js';
+import {IN_FLIGHT_GRACE_MS,RETENTION_STEPS,historyMutationSql,historyCandidateSql} from '../../cloudflare-v2/src/persistence/trading_five_day_retention.js';
 const account=process.env.CLOUDFLARE_ACCOUNT_ID,token=process.env.CLOUDFLARE_API_TOKEN,id='4f00d59a-3d90-4146-832d-36230d5648bb';
 if(!/^[a-f0-9]{32}$/i.test(account||'')||!token)throw Error('Trading credentials unavailable');
 const root='https://api.cloudflare.com/client/v4/accounts/'+account,endpoint='/d1/database/'+id;
@@ -17,14 +17,14 @@ const control=await one('SELECT active_authority,authority_epoch,writes_fenced F
 if(control?.active_authority!=='d1'||Number(control.authority_epoch)!==1||Number(control.writes_fenced)!==0)throw Error('Unexpected authority');
 const worker=await api('/workers/scripts/mkety-copier-engine/settings');
 const bindings=worker?.bindings||[];
-if(!bindings.some(x=>x.name==='DB'&&x.type==='d1'&&x.id===id)||!bindings.some(x=>x.name==='TRADING_STORAGE_AUTHORITY'&&x.text==='d1')||!bindings.some(x=>x.name==='TRADING_D1_HISTORY_RETIREMENT_CAPABLE'&&x.text==='true'))throw Error('Verified retirement-aware production Worker required');
+if(!bindings.some(x=>x.name==='DB'&&x.type==='d1'&&x.id===id)||!bindings.some(x=>x.name==='TRADING_STORAGE_AUTHORITY'&&x.text==='d1')||!bindings.some(x=>x.name==='TRADING_D1_HISTORY_RETIREMENT_CAPABLE'&&x.text==='true')||!bindings.some(x=>x.name==='TRADING_PERSIST_OPERATION_LOGS'&&x.text==='false'))throw Error('Verified retirement-aware production Worker required');
 const mode=process.env.TRADING_HISTORY_MODE;
 if(!['activate','maintain','preview'].includes(mode))throw Error('Explicit retention mode required');
 const apply=mode!=='preview';
 const auth="EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=1 AND writes_fenced=0)";
 const marker=retiredHistoryExistsSql(1);
 const getMarker=()=>one("SELECT last_sequence,updated_at FROM trading_replication_checkpoints WHERE consumer=? AND direction='d1_to_postgres' AND authority_epoch=1",[RETIRED_HISTORY_CONSUMER]);
-const now=new Date().toISOString(),cutoff=new Date(Date.now()-HISTORY_DAYS*86400000).toISOString();
+const now=new Date().toISOString(),cutoff=new Date(Date.now()-IN_FLIGHT_GRACE_MS).toISOString();
 let retired=await getMarker();
 if(!retired&&mode==='activate'){
  // This distinct consumer is a retirement watermark, never the real replica
@@ -55,7 +55,7 @@ if(apply){
  }
  const left=Number((await one("SELECT COUNT(*) AS n FROM trading_replication_journal WHERE direction='d1_to_postgres' AND authority_epoch=1 AND sequence<=?",[through])).n);
  if(left!==0)throw Error('Retired journal readback incomplete');
- // Only post-retirement receipt rows older than five days are eligible here.
+ // Expire finished repair claims after the in-flight exclusion.
  const claimResult=await q("DELETE FROM trading_replication_journal WHERE direction='d1_to_postgres' AND authority_epoch=1 AND sequence>? AND julianday(created_at)<julianday(?) AND json_extract(payload_json,'$[0]')='mkety-trading-journal:receipt:v1' AND "+auth+" AND "+marker,[through,cutoff]);
  report.expiredClaims=Number(claimResult.meta?.changes||0);
  // Historical quarantine notices are no longer actionable after retirement.
@@ -75,4 +75,4 @@ for(const step of RETENTION_STEPS){
 }
 report.after=(await api(endpoint)).file_size;
 report.complete=true;
-console.log('Trading five-day retention result: '+JSON.stringify(report));
+console.log('Trading minimal retention result: '+JSON.stringify(report));
