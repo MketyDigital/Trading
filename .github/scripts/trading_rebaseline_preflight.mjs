@@ -21,3 +21,11 @@ const counts={};
 for(const t of REBASELINE_TABLES){const rows=await call('/query','SELECT COUNT(*) AS n FROM "'+t+'"');counts[t]=Number(rows[0]?.n);}
 const report=buildRebaselinePreflight({tables,control,counter,checkpoint,counts});
 console.log('Trading current-state baseline preflight (aggregate, not parity proof): '+JSON.stringify({...report,fileSize:identity.file_size}));
+
+ // A one-time categorical inventory only; never print payloads, identifiers, or raw error details.
+const operations=await call('/query',"SELECT stage,status,operation,COUNT(*) AS rows,SUM(length(CAST(details AS BLOB))) AS detail_bytes FROM operation_journal GROUP BY stage,status,operation ORDER BY rows DESC LIMIT 40");
+console.log('Operation notice categories: '+JSON.stringify(operations));
+const sampled=[];
+const starts=[0,Math.max(0,Math.floor(report.sourceSequence/2)-5000),Math.max(0,report.sourceSequence-10000)];
+for(const start of starts){const end=start+10000;const rows=await call('/query',"SELECT entity_type,COUNT(*) AS rows,SUM(length(CAST(payload_json AS BLOB))) AS payload_bytes FROM trading_replication_journal WHERE direction='d1_to_postgres' AND authority_epoch=1 AND sequence>"+start+" AND sequence<="+end+" GROUP BY entity_type ORDER BY payload_bytes DESC");sampled.push({start,end,rows})}
+console.log('Bounded journal payload distribution: '+JSON.stringify(sampled));
