@@ -7,7 +7,7 @@ export const IN_FLIGHT_GRACE_MS=30*60*1000;
 const old=column=>`julianday(${column}) IS NOT NULL AND julianday(${column})<julianday(?1)`;
 const recent=column=>`(julianday(${column}) IS NULL OR julianday(${column})>=julianday(?1))`;
 const unsettledDelivery=d=>`(${d}.status NOT IN ('SUCCEEDED','FAILED') OR COALESCE(${d}.failure_class,'') NOT IN ('','TERMINAL') OR ${d}.next_attempt_at IS NOT NULL OR ${d}.lease_expires_at IS NOT NULL)`;
-const terminal="('CLOSED','CANCELLED','CANCELED','FAILED','SUPERSEDED')";
+const terminal="('CLOSED','CANCELLED','CANCELED','SUPERSEDED')";
 const linked=(g,e)=>`(${g}.source_event_id=${e}.id OR EXISTS(SELECT 1 FROM json_each(${g}.source_event_ids) j WHERE j.value=${e}.id OR j.value=${e}.external_event_id))`;
 const groupUnsettled=g=>`(${g}.status NOT IN ${terminal} OR NOT EXISTS(SELECT 1 FROM position_legs l WHERE l.position_group_id=${g}.id) OR EXISTS(SELECT 1 FROM position_legs l WHERE l.position_group_id=${g}.id AND (l.status NOT IN ${terminal} OR ${recent('l.updated_at')} OR (l.status='CLOSED' AND l.closed_at IS NULL AND COALESCE(l.last_broker_status,'')<>'CLOSURE_RECONCILED' AND substr(COALESCE(l.failure_code,''),1,14)<>'OWNER_RETIRED:'))))`;
 const eventProtected=e=>`(
@@ -18,7 +18,7 @@ const eventProtected=e=>`(
 const completed=e=>`(
  ${e}.processing_status='NO_ACTION'
  OR EXISTS(SELECT 1 FROM position_groups g WHERE g.workspace_id=${e}.workspace_id AND ${linked('g',e)} AND NOT ${groupUnsettled('g')})
- OR EXISTS(SELECT 1 FROM destination_deliveries d WHERE d.workspace_id=${e}.workspace_id AND d.trading_event_id=${e}.id AND NOT ${unsettledDelivery('d')})
+
 )`;
 const auth="EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=1 AND writes_fenced=0)";
 const gate=auth+" AND "+retiredHistoryExistsSql(1);
