@@ -18,8 +18,10 @@ async function request(path,body){
 async function query(sql,params=[]){const result=(await request('/query',{sql,params:params.map(String)}))[0];if(!result?.success)throw Error('D1 statement failed');return result;}
 const control=(await query('SELECT active_authority,authority_epoch,writes_fenced FROM trading_storage_control WHERE singleton_id=1')).results[0];
 if(control?.active_authority!=='d1'||Number(control.authority_epoch)!==1||Number(control.writes_fenced)!==0)throw Error('authority changed');
+const checkpoint=Number((await query("SELECT last_sequence FROM trading_replication_checkpoints WHERE consumer='trading-passive-replica-v1' AND direction='d1_to_postgres' AND authority_epoch=1")).results[0]?.last_sequence||0);
+if(apply&&checkpoint<1000)throw Error('Pilot range is not fully acknowledged');
 const before=(await request('')).file_size;
-const report={mode:apply?'apply':'preview',before,first:1,last:1000,examined:0,eligible:0,verified:0,originalBytes:0,compactBytes:0,skippedLarge:0};
+const report={mode:apply?'apply':'preview',before,checkpoint,first:1,last:1000,examined:0,eligible:0,verified:0,originalBytes:0,compactBytes:0,skippedLarge:0};
 let cursor=0;
 while(cursor<report.last){
  const page=(await query("SELECT sequence,CASE WHEN LENGTH(CAST(payload_json AS BLOB))<=65536 THEN payload_json ELSE NULL END AS payload_json FROM trading_replication_journal WHERE direction='d1_to_postgres' AND authority_epoch=1 AND sequence>? AND sequence<=? ORDER BY sequence LIMIT 25",[cursor,report.last])).results;
@@ -36,7 +38,7 @@ while(cursor<report.last){
   updates.push({sequence:cursor,original:row.payload_json,compact});
  }
  if(!apply||!updates.length)continue;
- const sql="UPDATE trading_replication_journal SET payload_json=? WHERE direction='d1_to_postgres' AND authority_epoch=1 AND sequence=? AND payload_json=? AND EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=1 AND writes_fenced=0)";
+ const sql="UPDATE trading_replication_journal SET payload_json=? WHERE direction='d1_to_postgres' AND authority_epoch=1 AND sequence=? AND payload_json=? AND EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=1 AND writes_fenced=0) AND EXISTS(SELECT 1 FROM trading_replication_checkpoints WHERE consumer='trading-passive-replica-v1' AND direction='d1_to_postgres' AND authority_epoch=1 AND last_sequence>=1000)";
  const result=await request('/query',{batch:updates.map(row=>({sql,params:[row.compact,String(row.sequence),row.original]}))});
  if(!Array.isArray(result)||result.length!==updates.length||result.some(x=>!x.success||Number(x.meta?.changes)!==1))throw Error('compaction compare-and-swap not confirmed; inspect before retry');
  const readback=(await query("SELECT sequence,payload_json FROM trading_replication_journal WHERE direction='d1_to_postgres' AND authority_epoch=1 AND sequence IN ("+updates.map(()=>'?').join(',')+")",updates.map(x=>x.sequence))).results;
