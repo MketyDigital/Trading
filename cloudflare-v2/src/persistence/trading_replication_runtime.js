@@ -1,3 +1,4 @@
+import {readHistoryRetirement} from './d1_history_retirement.js';
 import { D1ReplicationJournal } from './d1_replication_journal.js';
 import { PostgresReplicationJournal } from './postgres_replication_journal.js';
 import { replayReplicationPage, ReplicationPageApplyError } from './replication_runner.js';
@@ -144,6 +145,11 @@ export async function createTradingReplicationRuntime(env = {}, {
 } = {}) {
   const authority = resolveTradingStorageAuthority(env);
   if (!env.DB || typeof env.DB.prepare !== 'function') throw new Error('D1 binding DB is required for passive replication');
+  const retirement=await readHistoryRetirement(env.DB,authority.authorityEpoch);
+  if(retirement){
+    if(authority.kind!=='d1')throw Error('Retired history requires a verified new PostgreSQL baseline');
+    return {async run(){await verifyTradingStorageAuthority(authority);return {authority:'d1',direction:'d1_to_postgres',ok:true,skipped:true,reason:'PASSIVE_REBASELINE_REQUIRED',retiredThrough:Number(retirement.retiredThrough)};},async close(){}};
+  }
   if (!env.TRADING_PG || typeof env.TRADING_PG.connectionString !== 'string' || !env.TRADING_PG.connectionString.trim()) {
     throw new Error('TRADING_PG Hyperdrive binding is required for passive replication');
   }
@@ -161,6 +167,10 @@ export async function createTradingReplicationRuntime(env = {}, {
   return {
     async run() {
       await verifyTradingStorageAuthority(authority, { postgresDatabase });
+      if(authority.kind==='d1'){
+        const retired=await readHistoryRetirement(env.DB,authority.authorityEpoch);
+        if(retired)return {authority:'d1',direction:'d1_to_postgres',ok:true,skipped:true,reason:'PASSIVE_REBASELINE_REQUIRED',retiredThrough:Number(retired.retiredThrough)};
+      }
       let checkpoint = await readCheckpoint(authority, postgresDatabase, direction);
       let pages = 0;
       let applied = 0;
