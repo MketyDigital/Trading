@@ -1,0 +1,47 @@
+name: Trading Portal Connectivity
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/trading-portal-connectivity.yml']
+permissions:
+  contents: read
+jobs:
+  connectivity:
+    runs-on: ubuntu-24.04
+    environment: staging
+    timeout-minutes: 3
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - name: Check public DNS and HTTPS without authentication
+        shell: bash
+        run: |
+          set -u
+          for resolver in 1.1.1.1 8.8.8.8; do
+            for type in A AAAA; do
+              echo "DNS resolver=$resolver type=$type"
+              dig +time=3 +tries=1 @"$resolver" trade.mkety.com "$type" +noall +answer +comments || true
+            done
+          done
+          for path in / /api/v1/health; do
+            for family in -4 -6; do
+              echo "HTTPS family=$family path=$path"
+              curl "$family" --connect-timeout 5 --max-time 15 -sS -o /dev/null -w 'http=%{http_code} dns=%{time_namelookup} tls=%{time_appconnect} first_byte=%{time_starttransfer} total=%{time_total}\n' "https://trade.mkety.com$path" || true
+            done
+          done
+      - name: Verify exact Trading hostname mapping read-only
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          const token=process.env.CLOUDFLARE_API_TOKEN,account=process.env.CLOUDFLARE_ACCOUNT_ID;
+          async function get(path){const r=await fetch('https://api.cloudflare.com/client/v4'+path,{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(10000)});const b=await r.json();if(!r.ok||!b.success){console.log('CF read status='+r.status+' code='+String(b.errors?.[0]?.code||''));return null}return b.result}
+          const zones=await get('/zones?name=mkety.com&status=active');
+          if(Array.isArray(zones)&&zones.length===1){const z=zones[0];const records=await get('/zones/'+z.id+'/dns_records?name=trade.mkety.com');
+          console.log('TRADING_DNS='+JSON.stringify(records?.map(x=>({type:x.type,proxied:x.proxied,ttl:x.ttl}))||[]));
+          const routes=await get('/zones/'+z.id+'/workers/routes');
+          console.log('TRADING_ROUTES='+JSON.stringify(routes?.filter(x=>x.pattern==='trade.mkety.com/*'||x.pattern==='*trade.mkety.com/*').map(x=>({pattern:x.pattern,script:x.script}))||[]));}
+          const domains=await get('/accounts/'+account+'/workers/domains');
+          console.log('TRADING_CUSTOM_DOMAIN='+JSON.stringify((Array.isArray(domains)?domains:[]).filter(x=>x.hostname==='trade.mkety.com').map(x=>({hostname:x.hostname,service:x.service,environment:x.environment}))));
+          NODE
