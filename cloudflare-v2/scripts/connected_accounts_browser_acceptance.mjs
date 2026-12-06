@@ -74,7 +74,7 @@ const browser = await chromium.launch({ headless: true });
 try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   const failures = [];
-  const requests = [];
+  const requests = [], mutations = [];
   page.on('pageerror', error => failures.push(error.message));
   page.on('console', message => { if (message.type() === 'error') failures.push(message.text()); });
   await page.addInitScript(() => {
@@ -100,6 +100,7 @@ try {
     const url = new URL(route.request().url());
     if (url.pathname === '/') return route.fulfill({ status: 200, contentType: 'text/html', body: portal });
     requests.push(url.pathname);
+    if(['POST','PATCH','PUT','DELETE'].includes(route.request().method()) && (url.pathname==='/api/v1/admin/logical-routes/reconcile'||url.pathname==='/api/v1/admin/destinations/dest-1'))mutations.push({path:url.pathname,method:route.request().method(),body:route.request().postDataJSON()});
     return route.fulfill({ status: 200, contentType: 'application/json',
       body: JSON.stringify(fixture(url.pathname)) });
   });
@@ -160,12 +161,14 @@ try {
   await page.setViewportSize({width:390,height:844});
   await page.locator('[data-view="routing"]').first().click();
   await page.locator('#granularExistingRoute option[value="route-1"]').waitFor({state:'attached'});
-  await page.locator('#granularExistingRoute').selectOption('route-1');
+  await page.locator('#enterpriseRouteControlRows [data-open-routing-route="route-1"]').click({timeout:6000});
+  assert.equal(await page.locator('#granularExistingRoute').inputValue(),'route-1');
   assert.equal(await page.locator('#granularRouteSource').inputValue(),'source-1');
   assert.equal(await page.locator('#granularRouteDestination').inputValue(),'dest-1');
   assert.equal(await page.locator('#granularRouteFeeds [data-route-feed="feed-1"]').isChecked(),true);
   assert.equal(await page.locator('#granularRouteFeeds [data-route-feed="feed-2"]').isChecked(),true);
-  await page.locator('#granularExistingTelegramDestination').selectOption('dest-1');
+  await page.locator('#enterpriseDestinationControlRows [data-open-routing-destination="dest-1"]').click({timeout:6000});
+  assert.equal(await page.locator('#granularExistingTelegramDestination').inputValue(),'dest-1');
   assert.equal(await page.locator('#granularEndpointBotConnection').inputValue(),'bot-1');
   assert.equal(await page.locator('#granularTelegramDestinationChat').inputValue(),'-100123456');
   assert.equal(await page.locator('#granularTelegramTemplate').inputValue(),'template-1');
@@ -175,6 +178,25 @@ try {
   assert.equal(await page.locator('#granularRouteDestination').inputValue(),'dest-1');
   assert.equal(await page.locator('#granularEndpointBotConnection').inputValue(),'bot-1');
   await page.screenshot({path:artifacts+'/routing-mobile.png',fullPage:true,timeout:7000});
+  await page.locator('#granularRouteName').fill('Renamed route');
+  await page.locator('#granularSaveRoute').click();
+  await page.waitForFunction(()=>document.getElementById('granularRouteMessage').textContent.includes('Route saved'));
+  await page.waitForFunction(()=>document.getElementById('granularLoadStatus').textContent==='Routing settings loaded.');
+  const routeWrite=mutations.filter(x=>x.path.endsWith('/logical-routes/reconcile'));
+  assert.equal(routeWrite.length,1);
+  assert.equal(routeWrite[0].body.routeName,'Renamed route');
+  assert.deepEqual(routeWrite[0].body.previousRouteIds,['row-1']);
+  assert.deepEqual(routeWrite[0].body.selectedFeedIds,['feed-1','feed-2']);
+  assert.equal(routeWrite[0].body.filters.customRule,'preserve');
+  await page.locator('#granularTelegramDestinationName').fill('Renamed channel');
+  await page.locator('#granularSaveTelegramDestination').click();
+  await page.waitForFunction(()=>document.getElementById('granularEndpointMessage').textContent.includes('updated in place'));
+  const endpointWrite=mutations.filter(x=>x.path.endsWith('/destinations/dest-1'));
+  assert.equal(endpointWrite.length,1);
+  assert.equal(endpointWrite[0].method,'PATCH');
+  assert.equal(endpointWrite[0].body.displayName,'Renamed channel');
+  assert.equal(endpointWrite[0].body.credentialConnectionId,'bot-1');
+  assert.equal(endpointWrite[0].body.templateId,'template-1');
   console.log('ROUTING_MOBILE_EDITOR=PASS');
   assert.deepEqual(failures, [], 'browser script errors must not be swallowed');
   console.log('CONNECTED_ACCOUNT_BROWSER=PASS');
