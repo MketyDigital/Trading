@@ -19,7 +19,7 @@ export function d1DirtyCaptureDDL(){
   row_key TEXT NOT NULL CHECK(length(row_key)>0),
   change_token TEXT NOT NULL CHECK(length(change_token)=32),
   PRIMARY KEY(authority_epoch,table_name,row_key)
- ) WITHOUT ROWID`];
+ ) WITHOUT ROWID`, `CREATE TABLE IF NOT EXISTS trading_standby_apply_guard (id INTEGER PRIMARY KEY CHECK(id=1))`];
  const mark=(table,row,when='1')=>`INSERT INTO ${D1_DIRTY_TABLE}(authority_epoch,table_name,row_key,change_token)
  SELECT authority_epoch,'${table}',CAST(${row}.${ident(keyFor(table))} AS TEXT),lower(hex(randomblob(16)))
  FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND writes_fenced=0 AND (${when})
