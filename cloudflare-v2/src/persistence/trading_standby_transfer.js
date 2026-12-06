@@ -24,7 +24,7 @@ function timestamp(v){
  const date=new Date(text);if(!Number.isFinite(date.getTime())||fraction.length>6)throw Error('Invalid standby timestamp');
  return date.toISOString().replace(/\.\d{3}Z$/,'.'+fraction.padEnd(6,'0')+'Z').replace(/(\.\d{3})0{3}Z$/,'$1Z');
 }
-function pgProjection(cols){return cols.map(c=>c.type.startsWith('timestamp')?quote(c.name)+'::text AS '+quote(c.name):quote(c.name)).join(',');}
+export function pgProjection(cols){return cols.map(c=>c.type.startsWith('timestamp')?quote(c.name)+'::text AS '+quote(c.name):quote(c.name)).join(',');}
 
 function convert(v,type,to){
  if(v===null)return null;
@@ -127,5 +127,47 @@ export async function syncPostgresStandbyBatch({db,postgresDatabase,authorityEpo
   let acknowledged=0;
   for(const k of rows)if(await acknowledgePostgresDirty(query,k))acknowledged++;
   return {selected:rows.length,acknowledged};
+ });
+}
+
+// Seed both source and target-only identities, without copying payloads or
+// deleting target rows here. The ordinary guarded consumer will read the
+// latest source row (or its absence). New mutations coalesce with this seed.
+// Run only after capture installation, before declaring standby parity.
+export async function seedD1StandbyTable({db,postgresDatabase,authorityEpoch,table,sourceAfter='',targetAfter='',limit=100}){
+ assertEpoch(authorityEpoch);
+ if(!Number.isSafeInteger(limit)||limit<1||limit>200)throw Error('Invalid standby baseline page size');
+ const spec=dirtyTableSpec(table);
+ return postgresDatabase.transaction(async query=>{
+  await verifyPg(query,authorityEpoch,'d1');await verifyD1(db,authorityEpoch,'d1');
+  const src=await d1Rows(db,'SELECT '+quote(spec.key)+' AS key FROM '+quote(spec.source)+' WHERE '+quote(spec.key)+'>? ORDER BY '+quote(spec.key)+' LIMIT ?',[sourceAfter,limit]);
+  // UUID columns cannot compare to the empty string; use text keyset order.
+  const dst=(await query('SELECT '+quote(spec.key)+'::text AS key FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+'::text>$1 ORDER BY '+quote(spec.key)+'::text LIMIT $2',[targetAfter,limit])).rows;
+  const keys=[...new Set([...src,...dst].map(r=>String(r.key)))];
+  if(keys.length){
+   // DO NOTHING preserves a newer captured token. Seeding never overwrites
+   // a pending mutation or pretends target data is already synchronized.
+   const sql="INSERT INTO trading_standby_dirty_keys(authority_epoch,table_name,row_key,change_token) SELECT ?,?,?,lower(hex(randomblob(16))) WHERE EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=? AND writes_fenced=0) ON CONFLICT(authority_epoch,table_name,row_key) DO NOTHING";
+   for(let offset=0;offset<keys.length;offset+=50){const results=await db.batch(keys.slice(offset,offset+50).map(key=>db.prepare(sql).bind(authorityEpoch,table,key,authorityEpoch)));if(results.some(r=>r.success===false))throw Error('Baseline seed failed');}
+  }
+  await verifyD1(db,authorityEpoch,'d1');
+  return {sourceAfter:src.at(-1)?.key??sourceAfter,targetAfter:dst.at(-1)?.key??targetAfter,sourceDone:src.length<limit,targetDone:dst.length<limit,selected:keys.length};
+ });
+}
+
+// Read-only keyed parity page. The caller must first drain ingress and
+// consumers and prove no concurrent writers before treating complete pages
+// as promotion evidence. No raw rows or credentials are returned.
+export async function verifyD1StandbyParityPage({db,postgresDatabase,authorityEpoch,table,after='',limit=100}){
+ assertEpoch(authorityEpoch);if(!Number.isSafeInteger(limit)||limit<1||limit>200)throw Error('Invalid parity page size');
+ const spec=dirtyTableSpec(table);
+ return postgresDatabase.transaction(async query=>{
+  await verifyPg(query,authorityEpoch,'d1');await verifyD1(db,authorityEpoch,'d1');
+  const definitions=await loadStandbyDefinitions(query);
+  const src=await d1Rows(db,'SELECT * FROM '+quote(spec.source)+' WHERE '+quote(spec.key)+'>? ORDER BY '+quote(spec.key)+' LIMIT ?',[after,limit]);
+  const dst=(await query('SELECT '+pgProjection(definitions[table])+' FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+'::text>$1 ORDER BY '+quote(spec.key)+'::text LIMIT $2',[after,limit])).rows;
+  if(src.length!==dst.length)throw Error('Standby parity row count mismatch: '+table);
+  for(let i=0;i<src.length;i++)assertStandbyParityRow(table,src[i],dst[i],definitions);
+  return {count:src.length,after:src.at(-1)?.[spec.key]??after,done:src.length<limit};
  });
 }
