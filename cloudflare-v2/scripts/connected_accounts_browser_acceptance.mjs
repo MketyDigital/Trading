@@ -52,9 +52,9 @@ function fixture(path) {
   if (path.endsWith('/admin/accounts')) return { ok: true, accounts };
   if (path.endsWith('/admin/workspace')) return { ok: true, workspace: { id: 'test-workspace', name: 'Fixture workspace' } };
   if (path.endsWith('/admin/sources')) return { ok: true, sources: [{id:'source-1',displayName:'Source one',providerType:'telegram_bot_api',enabled:true}] };
-  if (path.endsWith('/admin/destinations')) return { ok: true, destinations: [{id:'dest-1',destinationType:'telegram',displayName:'Channel one',destinationRef:'-100123456',credentialConnectionId:'bot-1',templateId:'template-1',settings:{formattingMode:'clean'},enabled:true}] };
+  if (path.endsWith('/admin/destinations')) return { ok: true, destinations: [{id:'dest-1',destinationType:'telegram',displayName:'Channel one',destinationRef:'-100123456',credentialConnectionId:'bot-1',templateId:'template-1',settings:{formattingMode:'clean'},enabled:true},{id:'dest-broker',destinationType:'broker_account',displayName:'MT5 target',destinationRef:'mt5-demo',templateId:'template-1',enabled:true},{id:'dest-webhook',destinationType:'internal_webhook',displayName:'Webhook target',destinationRef:'https://example.test/hook',settings:{webhookMode:'raw_json',timeoutMs:5000},credentialConfigured:true,enabled:true}] };
   if (path.endsWith('/admin/templates')) return { ok: true, templates: [{id:'template-1',templateName:'Template one',formattingMode:'clean'}] };
-  if(path.endsWith('/admin/sources/source-1/feeds')) return {ok:true,feeds:[{id:'feed-1',displayName:'Feed one',providerFeedId:'-1001',isActive:true},{id:'feed-2',displayName:'Old feed',providerFeedId:'-1002',isActive:false}]};
+  if(path.endsWith('/admin/sources/source-1/feeds')) return {ok:true,feeds:[{id:'feed-1',display_name:'Gold signals',provider_feed_id:'-1001',is_active:1},{id:'feed-2',display_name:null,provider_feed_id:'-1002',is_active:0}]};
   if(path.endsWith('/admin/destination-connections')) return {ok:true,destinationConnections:[{id:'bot-1',providerType:'telegram_bot_api',displayName:'Saved bot',enabled:true}]};
   if(path.endsWith('/admin/logical-routes')) return {ok:true,logicalRoutes:[{logicalRouteKey:'route-1',sourceConnectionId:'source-1',destinationId:'dest-1',routeName:'Existing route',routeIds:['row-1'],mode:'selective',selectedFeedIds:['feed-1','feed-2'],filters:{allowedCanonicalSymbols:['EURUSD'],customRule:'preserve'},enabled:true}]};
   if (path.endsWith('/admin/routes')) return { ok: true, routes: [] };
@@ -100,7 +100,7 @@ try {
     const url = new URL(route.request().url());
     if (url.pathname === '/') return route.fulfill({ status: 200, contentType: 'text/html', body: portal });
     requests.push(url.pathname);
-    if(['POST','PATCH','PUT','DELETE'].includes(route.request().method()) && (url.pathname==='/api/v1/admin/logical-routes/reconcile'||url.pathname==='/api/v1/admin/destinations/dest-1'))mutations.push({path:url.pathname,method:route.request().method(),body:route.request().postDataJSON()});
+    if(['POST','PATCH','PUT','DELETE'].includes(route.request().method()) && (url.pathname==='/api/v1/admin/logical-routes/reconcile'||url.pathname.startsWith('/api/v1/admin/destinations/dest-')))mutations.push({path:url.pathname,method:route.request().method(),body:route.request().postDataJSON()});
     return route.fulfill({ status: 200, contentType: 'application/json',
       body: JSON.stringify(fixture(url.pathname)) });
   });
@@ -167,6 +167,10 @@ try {
   assert.equal(await page.locator('#granularRouteDestination').inputValue(),'dest-1');
   assert.equal(await page.locator('#granularRouteFeeds [data-route-feed="feed-1"]').isChecked(),true);
   assert.equal(await page.locator('#granularRouteFeeds [data-route-feed="feed-2"]').isChecked(),true);
+  assert.match(await page.locator('#granularRouteFeeds').innerText(),/Gold signals/);
+  assert.match(await page.locator('#granularRouteFeeds').innerText(),/-1001/);
+  assert.match(await page.locator('#granularRouteFeeds').innerText(),/-1002/);
+  assert.match(await page.locator('#granularRouteFeeds').innerText(),/Disabled/);
   await page.locator('#enterpriseDestinationControlRows [data-open-routing-destination="dest-1"]').click({timeout:6000});
   assert.equal(await page.locator('#granularExistingTelegramDestination').inputValue(),'dest-1');
   assert.equal(await page.locator('#granularEndpointBotConnection').inputValue(),'bot-1');
@@ -197,6 +201,22 @@ try {
   assert.equal(endpointWrite[0].body.displayName,'Renamed channel');
   assert.equal(endpointWrite[0].body.credentialConnectionId,'bot-1');
   assert.equal(endpointWrite[0].body.templateId,'template-1');
+  await page.locator('#granularDestinationSummary [data-edit-destination="dest-broker"]').click();
+  await page.waitForFunction(()=>!document.getElementById('granularOtherAccount').disabled);
+  assert.equal(await page.locator('#granularOtherAccount').inputValue(),'mt5-demo');
+  assert.equal(await page.locator('#granularOtherTemplate').inputValue(),'template-1');
+  await page.locator('#granularOtherName').fill('Updated MT5 target');
+  await page.locator('#granularOtherSave').click();
+  await page.waitForFunction(()=>document.getElementById('granularOtherMessage').textContent.includes('updated in place'));
+  await page.waitForFunction(()=>document.getElementById('granularLoadStatus').textContent==='Routing settings loaded.');
+  assert.deepEqual(mutations.find(x=>x.path.endsWith('/dest-broker')).body,{displayName:'Updated MT5 target'});
+  await page.locator('#granularDestinationSummary [data-edit-destination="dest-webhook"]').click();
+  assert.equal(await page.locator('#granularOtherWebhookMode').inputValue(),'raw_json');
+  assert.equal(await page.locator('#granularOtherRef').inputValue(),'https://example.test/hook');
+  await page.locator('#granularOtherWebhookMode').selectOption('raw_text');
+  await page.locator('#granularOtherSave').click();
+  await page.waitForFunction(()=>document.getElementById('granularOtherMessage').textContent.includes('updated in place'));
+  assert.deepEqual(mutations.find(x=>x.path.endsWith('/dest-webhook')).body,{settings:{webhookMode:'raw_text',timeoutMs:5000}});
   console.log('ROUTING_MOBILE_EDITOR=PASS');
   assert.deepEqual(failures, [], 'browser script errors must not be swallowed');
   console.log('CONNECTED_ACCOUNT_BROWSER=PASS');
