@@ -2,7 +2,7 @@ name: Trading Compact Standby Proof
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/trading-compact-standby-proof.yml']
+    paths: ['.github/workflows/trading-compact-standby-proof.yml', '.github/scripts/trading_compact_standby_probe*.mjs']
   workflow_dispatch:
 permissions:
   contents: read
