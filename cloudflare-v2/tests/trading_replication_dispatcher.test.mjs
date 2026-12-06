@@ -18,3 +18,16 @@ test('dispatcher sends broker observation events to the existing exact-leg appli
   assert.equal(row.last_broker_status,'ACTIVITY_CONFIRMED');assert.equal(Number(row.stop_loss),1.05);
  }finally{s.sqlite.close();}
 });
+
+test('retired notices do not reappear on either passive target and stale authority still fails',async()=>{
+ const s=setup();try{
+ const event={direction:'postgres_to_d1',authorityEpoch:1,entityType:'operation_journal_entry',entityId:'ws:accepted',operation:'upsert',payload:{id:'op',row:{workspace_id:'ws',evidence_key:'accepted',correlation_id:'evt',trading_event_id:'signal',stage:'INGRESS',operation:'source_event_accepted',status:'SUCCEEDED'}}};
+ await applyTradingReplicationEvent(event,{targetAuthority:s.targetAuthority});
+ assert.equal(s.sqlite.prepare('SELECT COUNT(*) n FROM operation_journal').get().n,0);
+ s.sqlite.prepare("UPDATE trading_storage_control SET active_authority='d1'").run();
+ await assert.rejects(()=>applyTradingReplicationEvent(event,{targetAuthority:s.targetAuthority}),/stale or mismatched authority/);
+ const calls=[];const postgresDatabase={transaction:async(fn)=>fn(async(sql)=>{calls.push(sql);if(sql.includes('authority_control'))return {rows:[{active_authority:'d1',authority_epoch:1}]};throw Error('Retired notice must not insert')})};
+ await applyTradingReplicationEvent({...event,direction:'d1_to_postgres'},{targetAuthority:{kind:'postgres',authorityEpoch:1},postgresDatabase});
+ assert.equal(calls.length,1);
+ }finally{s.sqlite.close()}
+});
