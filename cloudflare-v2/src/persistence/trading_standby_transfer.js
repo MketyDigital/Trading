@@ -1,0 +1,101 @@
+import {DIRTY_TABLES,dirtyTableSpec,prepareD1DirtyAcknowledgement,acknowledgePostgresDirty} from './trading_dirty_keys.js';
+
+// Explicit current-state transfer adapters. Do not run against live stores
+// until baseline, capture installation and target role gates are verified.
+const quote=x=>{if(!/^[a-z_][a-z0-9_]*$/.test(x))throw Error('Invalid column identity');return '"'+x+'"';};
+const qualified=t=>'trading_storage.'+quote(t);
+const tables=DIRTY_TABLES;
+const stable=x=>Array.isArray(x)?'['+x.map(stable).join(',')+']':x&&typeof x==='object'?'{'+Object.keys(x).sort().map(k=>JSON.stringify(k)+':'+stable(x[k])).join(',')+'}':JSON.stringify(x);
+function assertEpoch(epoch){if(!Number.isSafeInteger(epoch)||epoch<1)throw Error('Invalid standby authority epoch');}
+function checkSize(limit){if(!Number.isInteger(limit)||limit<1||limit>50)throw Error('Invalid standby batch size');}
+function parseJson(v){return typeof v==='string'?JSON.parse(v):v;}
+function convert(v,type,to){
+ if(v===null)return null;
+ if(type==='jsonb'||type==='json'){const parsed=to==='postgres'?parseJson(v):v;return JSON.stringify(parsed);}
+ if(type==='ARRAY'){const parsed=to==='postgres'?parseJson(v):v;if(!Array.isArray(parsed)||parsed.some(x=>typeof x!=='string'))throw Error('Unsupported standby array');return to==='postgres'?parsed:JSON.stringify(parsed);}
+ if(type==='boolean'){if(to==='postgres'){if(![0,1,false,true].includes(v))throw Error('Invalid standby boolean');return Boolean(v);}if(typeof v!=='boolean')throw Error('Invalid PostgreSQL boolean');return Number(v);}
+ if(type==='timestamp with time zone'||type==='timestamp without time zone'){const d=v instanceof Date?v:new Date(v);if(!Number.isFinite(d.getTime()))throw Error('Invalid standby timestamp');return d.toISOString();}
+ if(['smallint','integer','bigint','numeric','real','double precision'].includes(type)){
+  if(typeof v!=='number'&&typeof v!=='string')throw Error('Invalid standby numeric');
+  if(!Number.isFinite(Number(v)))throw Error('Invalid standby numeric');
+  // Reject integers outside the JS safe domain; never silently truncate IDs.
+  if(['smallint','integer','bigint'].includes(type)&&!Number.isSafeInteger(Number(v)))throw Error('Unsafe standby integer');
+  return to==='postgres'?v:Number(v);
+ }
+ if(!['text','uuid','character varying','character','date'].includes(type)||typeof v!=='string')throw Error('Unsupported standby column type');
+ return v;
+}
+export async function loadStandbyDefinitions(query){
+ const names=tables.map(t=>dirtyTableSpec(t).target);
+ const result=await query("SELECT table_name,column_name,data_type FROM information_schema.columns WHERE table_schema='trading_storage' AND table_name=ANY($1::text[]) ORDER BY table_name,ordinal_position",[names]);
+ const defs={};
+ for(const t of tables){const spec=dirtyTableSpec(t),columns=result.rows.filter(r=>r.table_name===spec.target).map(r=>({name:r.column_name,type:r.data_type}));if(!columns.length||!columns.some(c=>c.name===spec.key))throw Error('Standby schema scope incomplete: '+t);defs[t]=columns;}
+ return defs;
+}
+export function standbyRowStatement({table,row,key,definitions,target}){
+ const spec=dirtyTableSpec(table),cols=definitions[table];
+ if(!['d1','postgres'].includes(target)||!Array.isArray(cols)||!cols.length||typeof key!=='string'||!key)throw Error('Invalid standby transfer row');
+ const name=target==='postgres'?qualified(spec.target):quote(spec.source);
+ const placeholder=i=>target==='postgres'?'$'+(i+1):'?';
+ if(row===null)return {sql:'DELETE FROM '+name+' WHERE '+quote(spec.key)+'='+placeholder(0),values:[key]};
+ if(Object.keys(row).length!==cols.length||cols.some(c=>!Object.hasOwn(row,c.name))||String(row[spec.key])!==key)throw Error('Standby row schema/identity mismatch: '+table);
+ const fields=cols.map(c=>quote(c.name));
+ const values=cols.map(c=>convert(row[c.name],c.type,target));
+ const updates=cols.filter(c=>c.name!==spec.key).map(c=>quote(c.name)+'=excluded.'+quote(c.name));
+ return {sql:'INSERT INTO '+name+' ('+fields.join(',')+') VALUES ('+values.map((_,i)=>placeholder(i)).join(',')+') ON CONFLICT ('+quote(spec.key)+') '+(updates.length?'DO UPDATE SET '+updates.join(','):'DO NOTHING'),values};
+}
+export function assertStandbyParityRow(table,a,b,definitions){
+ if(a===null||b===null){if(a!==b)throw Error('Standby row presence mismatch: '+table);return;}
+ const cols=definitions[table];
+ const canonical=(row,kind)=>Object.fromEntries(cols.map(c=>{if(!Object.hasOwn(row,c.name))throw Error('Standby column missing');let v=row[c.name];if(v!==null){if(['jsonb','json','ARRAY'].includes(c.type))v=kind==='d1'?parseJson(v):v;else if(c.type==='boolean')v=Boolean(v);else if(c.type.startsWith('timestamp'))v=new Date(v).toISOString();else if(['smallint','integer','bigint','numeric','real','double precision'].includes(c.type))v=Number(v);}return[c.name,v]}));
+ if(stable(canonical(a,'d1'))!==stable(canonical(b,'postgres')))throw Error('Standby row parity mismatch: '+table);
+}
+async function verifyPg(query,epoch,source){
+ const r=(await query('SELECT active_authority,authority_epoch,writes_fenced FROM trading_storage.authority_control WHERE singleton_id=1 FOR UPDATE')).rows[0];
+ if(r?.active_authority!==source||Number(r.authority_epoch)!==epoch||r.writes_fenced!==(source==='d1'))throw Error('PostgreSQL standby authority mismatch');
+}
+async function verifyD1(db,epoch,source){
+ const r=await db.prepare('SELECT active_authority,authority_epoch,writes_fenced FROM trading_storage_control WHERE singleton_id=1').first();
+ if(r?.active_authority!==source||Number(r.authority_epoch)!==epoch||Number(r.writes_fenced)!==(source==='postgres'?1:0))throw Error('D1 standby authority mismatch');
+}
+const d1Rows=async(db,sql,args=[])=>{const result=await db.prepare(sql).bind(...args).all();if(result.success===false||!Array.isArray(result.results))throw Error('D1 standby read failed');return result.results;};
+const ordered=rows=>[...rows].sort((a,b)=>a.row===null&&b.row!==null?1:a.row!==null&&b.row===null?-1:a.row===null?tables.indexOf(b.tableName)-tables.indexOf(a.tableName):tables.indexOf(a.tableName)-tables.indexOf(b.tableName));
+
+// Target PostgreSQL transaction serializes source reads and writes. Read
+// current source row AFTER acquiring target lock; never apply a stale page
+// captured by a competing consumer. Acknowledgements follow target commit.
+export async function syncD1StandbyBatch({db,postgresDatabase,authorityEpoch,limit=25}){
+ assertEpoch(authorityEpoch);checkSize(limit);
+ const applied=await postgresDatabase.transaction(async query=>{
+  await verifyPg(query,authorityEpoch,'d1');await verifyD1(db,authorityEpoch,'d1');
+  const definitions=await loadStandbyDefinitions(query);
+  const keys=await d1Rows(db,'SELECT authority_epoch AS authorityEpoch,table_name AS tableName,row_key AS rowKey,change_token AS changeToken FROM trading_standby_dirty_keys WHERE authority_epoch=? ORDER BY table_name,row_key LIMIT ?',[authorityEpoch,limit]);
+  const rows=[];
+  for(const k of keys){const spec=dirtyTableSpec(k.tableName);const row=await db.prepare('SELECT * FROM '+quote(spec.source)+' WHERE '+quote(spec.key)+'=?').bind(k.rowKey).first();rows.push({...k,authorityEpoch,row:row??null});}
+  for(const k of ordered(rows)){const st=standbyRowStatement({table:k.tableName,row:k.row,key:k.rowKey,definitions,target:'postgres'});await query(st.sql,st.values);}
+  for(const k of rows){const spec=dirtyTableSpec(k.tableName),r=(await query('SELECT * FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+'=$1',[k.rowKey])).rows[0]??null;assertStandbyParityRow(k.tableName,k.row,r,definitions);}
+  await verifyD1(db,authorityEpoch,'d1');return rows;
+ });
+ let acknowledged=0;
+ if(applied.length){const results=await db.batch(applied.map(k=>prepareD1DirtyAcknowledgement(db,k)));acknowledged=results.reduce((n,r)=>n+Number(r.meta?.changes||0),0);}
+ return {selected:applied.length,acknowledged};
+}
+
+// PostgreSQL source transaction serializes the reverse consumer. D1's
+// atomic batch is guarded inside each statement; no target writes when fenced
+// for a different authority or epoch. No promotion is performed here.
+export async function syncPostgresStandbyBatch({db,postgresDatabase,authorityEpoch,limit=25}){
+ assertEpoch(authorityEpoch);checkSize(limit);
+ return postgresDatabase.transaction(async query=>{
+  await verifyPg(query,authorityEpoch,'postgres');await verifyD1(db,authorityEpoch,'postgres');
+  const definitions=await loadStandbyDefinitions(query);
+  const keys=(await query('SELECT authority_epoch::integer AS "authorityEpoch",table_name AS "tableName",row_key AS "rowKey",change_token AS "changeToken" FROM trading_storage.standby_dirty_keys WHERE authority_epoch=$1 ORDER BY table_name,row_key LIMIT $2',[authorityEpoch,limit])).rows;
+  const rows=[];
+  for(const k of keys){const spec=dirtyTableSpec(k.tableName);const row=(await query('SELECT * FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+'=$1',[k.rowKey])).rows[0]??null;rows.push({...k,row});}
+  // Explicit D1 transactional gate: abort batch on authority mismatch using
+  // a CHECK violation, rather than quietly treating zero updates as applied.
+  // A dedicated guard is required before production activation.
+  if(rows.length)throw Error('Reverse transfer requires atomic D1 authority guard installation');
+  return {selected:0,acknowledged:0};
+ });
+}
