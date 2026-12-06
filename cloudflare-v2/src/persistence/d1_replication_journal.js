@@ -1,7 +1,8 @@
 import { assertAuthorityEpoch } from './trading_storage_authority.js';
 import { decodeReplicationPayloadJson, assertUnencodedReplicationPayload } from './replication_payload_codec.js';
 
-import {readJournalReceipt,receiptMatches,assertNotJournalReceipt} from './journal_receipt.js';
+import {retiredHistoryExistsSql} from './d1_history_retirement.js';
+import {makeJournalReceipt,readJournalReceipt,receiptMatches,assertNotJournalReceipt} from './journal_receipt.js';
 
 const REQUIRED = ['authorityEpoch', 'direction', 'idempotencyKey', 'entityType', 'entityId', 'operation', 'payload'];
 
@@ -13,7 +14,7 @@ export class D1ReplicationJournal {
   }
 
   async append(input) {
-    const { event, statements } = prepareD1ReplicationAppendStatements(this.db, input, { now: this.now });
+    const { event, statements } = prepareD1ReplicationAppendStatements(this.db, input, { now: this.now, retainLocalClaim: true });
     const results = await this.db.batch(statements);
     return readD1ReplicationEvent(this.db, event, Number(results?.[1]?.meta?.changes || 0) === 1);
   }
@@ -38,7 +39,7 @@ export class D1ReplicationJournal {
 }
 
 /** Build journal statements so domain writes can commit with their outbox event. */
-export function prepareD1ReplicationAppendStatements(db, input, { now = () => new Date().toISOString(), guardSql = '', guardValues = [] } = {}) {
+export function prepareD1ReplicationAppendStatements(db, input, { now = () => new Date().toISOString(), guardSql = '', guardValues = [], retainLocalClaim = false } = {}) {
   if (!db || typeof db.prepare !== 'function') throw new Error('D1 replication append requires a D1 binding');
     for (const key of REQUIRED) if (input?.[key] === undefined || input?.[key] === null || input[key] === '') throw new Error(`Replication journal ${key} is required`);
     const epoch = assertAuthorityEpoch(input.authorityEpoch);
@@ -59,6 +60,12 @@ export function prepareD1ReplicationAppendStatements(db, input, { now = () => ne
       payload: payloadJson,
       createdAt: now(),
     };
+    // Once history is retired, normal domain writes need no replication copy.
+    // A versioned repair still needs its atomic claim, stored as a digest only.
+    const retired = direction==='d1_to_postgres' ? retiredHistoryExistsSql(epoch) : '0';
+    if(!retainLocalClaim)guardSql=[guardSql,`NOT (${retired})`].filter(Boolean).map(x=>`(${x})`).join(' AND ');
+    const payloadExpr=retainLocalClaim ? `CASE WHEN ${retired} THEN ? ELSE ? END` : '?';
+    const payloadValues=retainLocalClaim ? [makeJournalReceipt(event.payload),event.payload] : [event.payload];
     const statements = [
     // D1 batch is transactional. The counter is advanced only for a new
     // idempotency key; the journal row reads that counter in the same batch.
@@ -82,14 +89,14 @@ export function prepareD1ReplicationAppendStatements(db, input, { now = () => ne
           direction, authority_epoch, sequence, idempotency_key, entity_type,
           entity_id, operation, payload_json, created_at
         )
-        SELECT ?, ?, last_sequence, ?, ?, ?, ?, ?, ?
+        SELECT ?, ?, last_sequence, ?, ?, ?, ?, ${payloadExpr}, ?
         FROM trading_replication_counters
         WHERE direction = ? AND authority_epoch = ?
           AND NOT EXISTS (
             SELECT 1 FROM trading_replication_journal
             WHERE direction = ? AND authority_epoch = ? AND idempotency_key = ?
           ) ${guardSql ? `AND (${guardSql})` : ''}
-      `).bind(direction, epoch, event.idempotencyKey, event.entityType, event.entityId, event.operation, event.payload, event.createdAt,
+      `).bind(direction, epoch, event.idempotencyKey, event.entityType, event.entityId, event.operation, ...payloadValues, event.createdAt,
         direction, epoch, direction, epoch, event.idempotencyKey, ...guardValues),
     ];
     return { event, statements };

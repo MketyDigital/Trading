@@ -1,3 +1,4 @@
+import {readHistoryRetirement,retiredHistoryExistsSql} from './d1_history_retirement.js';
 import { D1ReplicationJournal } from './d1_replication_journal.js';
 import { PostgresReplicationJournal } from './postgres_replication_journal.js';
 import { replayReplicationPage, ReplicationPageApplyError } from './replication_runner.js';
@@ -31,6 +32,7 @@ async function saveCheckpoint(authority, postgresDatabase, { direction, authorit
         SELECT 1 FROM trading_storage_control
         WHERE singleton_id = 1 AND active_authority = 'd1' AND authority_epoch = ? AND writes_fenced = 0
       )
+      AND NOT (${retiredHistoryExistsSql(authorityEpoch)})
       ON CONFLICT (consumer, direction, authority_epoch) DO UPDATE SET
         last_sequence = MAX(last_sequence, excluded.last_sequence), updated_at = excluded.updated_at
     `).bind(CONSUMER, direction, authorityEpoch, sequence, new Date().toISOString(), authorityEpoch).run();
@@ -104,6 +106,7 @@ async function recordReplicationHealth(authority, postgresDatabase, { direction,
     const result = await authority.binding.prepare(`
       INSERT INTO trading_replication_health(consumer,direction,authority_epoch,source_sequence,applied_sequence,last_success_at,last_error_at,last_error_code,updated_at)
       SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=? AND writes_fenced=0)
+      AND NOT (${retiredHistoryExistsSql(authority.authorityEpoch)})
       ON CONFLICT(consumer,direction,authority_epoch) DO UPDATE SET source_sequence=excluded.source_sequence,
         applied_sequence=excluded.applied_sequence,last_success_at=COALESCE(excluded.last_success_at,trading_replication_health.last_success_at),
         last_error_at=COALESCE(excluded.last_error_at,trading_replication_health.last_error_at),last_error_code=excluded.last_error_code,updated_at=excluded.updated_at
@@ -144,6 +147,11 @@ export async function createTradingReplicationRuntime(env = {}, {
 } = {}) {
   const authority = resolveTradingStorageAuthority(env);
   if (!env.DB || typeof env.DB.prepare !== 'function') throw new Error('D1 binding DB is required for passive replication');
+  const retirement=await readHistoryRetirement(env.DB,authority.authorityEpoch);
+  if(retirement){
+    if(authority.kind!=='d1')throw Error('Retired history requires a verified new PostgreSQL baseline');
+    return {async run(){await verifyTradingStorageAuthority(authority);return {authority:'d1',direction:'d1_to_postgres',ok:true,skipped:true,reason:'PASSIVE_REBASELINE_REQUIRED',retiredThrough:Number(retirement.retiredThrough)};},async close(){}};
+  }
   if (!env.TRADING_PG || typeof env.TRADING_PG.connectionString !== 'string' || !env.TRADING_PG.connectionString.trim()) {
     throw new Error('TRADING_PG Hyperdrive binding is required for passive replication');
   }
@@ -161,6 +169,10 @@ export async function createTradingReplicationRuntime(env = {}, {
   return {
     async run() {
       await verifyTradingStorageAuthority(authority, { postgresDatabase });
+      if(authority.kind==='d1'){
+        const retired=await readHistoryRetirement(env.DB,authority.authorityEpoch);
+        if(retired)return {authority:'d1',direction:'d1_to_postgres',ok:true,skipped:true,reason:'PASSIVE_REBASELINE_REQUIRED',retiredThrough:Number(retired.retiredThrough)};
+      }
       let checkpoint = await readCheckpoint(authority, postgresDatabase, direction);
       let pages = 0;
       let applied = 0;

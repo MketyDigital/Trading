@@ -280,7 +280,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
       const versionValues = expectedVersion === null ? [] : [rows.group.workspace_id,rows.group.runtime_group_id,expectedVersion];
       const guardSql = `${authoritySql} AND (${terminalGuard.sql})${versionCheck}${onlineGuard ? ` AND (${onlineGuard.sql})` : ''}${retirementGuard ? ` AND (${retirementGuard.sql})` : ''}`;
       const journal = prepareD1ReplicationAppendStatements(authority.binding, event, {
-        now: () => now(), guardSql, guardValues: [authority.authorityEpoch, ...terminalGuard.values, ...versionValues, ...(onlineGuard?.values || []),...(retirementGuard?.values || [])],
+        now: () => now(), retainLocalClaim: Boolean(claimGuard), guardSql, guardValues: [authority.authorityEpoch, ...terminalGuard.values, ...versionValues, ...(onlineGuard?.values || []),...(retirementGuard?.values || [])],
       });
       const results = await authority.binding.batch(claimGuard ? [...journal.statements,...statements] : [...statements,...journal.statements]);
       if (claimGuard && Number(results?.[1]?.meta?.changes || 0) !== 1) {

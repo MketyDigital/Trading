@@ -38,6 +38,7 @@ function normalized(row, fields, jsonFields) {
   return out;
 }
 function returnDuplicate(row, key) {
+  if(row.processing_status==='RETIRED')return {ok:true,duplicate:true,retired:true,[key]:row.id};
   const event = eventShape(dbRow(row));
   const interpretation = interpretationShape(dbRow(row));
   return { ok: true, duplicate: true, [key]: row.id, ...(event ? { event } : {}), ...(interpretation ? { interpretation } : {}) };
