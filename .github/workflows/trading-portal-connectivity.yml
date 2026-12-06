@@ -55,3 +55,28 @@ jobs:
           const domains=await get('/accounts/'+account+'/workers/domains');
           console.log('TRADING_CUSTOM_DOMAIN='+JSON.stringify((Array.isArray(domains)?domains:[]).filter(x=>x.hostname==='trade.mkety.com').map(x=>({hostname:x.hostname,service:x.service,environment:x.environment}))));
           NODE
+      - name: Restart timed-out validation for exact workspace hostname only
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[retry-copier-dcv]')
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          const hostname='copier.starpipsforex.com';
+          const token=process.env.CLOUDFLARE_API_TOKEN;
+          async function api(path,method='GET',body){const response=await fetch('https://api.cloudflare.com/client/v4'+path,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(15000)});const result=await response.json();if(!response.ok||!result.success)throw Error('Cloudflare request failed: HTTP '+response.status+' code='+String(result.errors?.[0]?.code||''));return result.result;}
+          const zones=await api('/zones?name=mkety.com&status=active');
+          if(zones.length!==1)throw Error('Unexpected SaaS zone');
+          const base='/zones/'+zones[0].id+'/custom_hostnames';
+          const rows=await api(base+'?hostname='+hostname);
+          if(rows.length!==1||rows[0].hostname!==hostname)throw Error('Expected exact workspace hostname');
+          const path=base+'/'+rows[0].id,current=await api(path);
+          if(current.hostname!==hostname||current.status!=='active')throw Error('Unexpected hostname state');
+          if(current.ssl?.status!=='validation_timed_out'){console.log('Validation restart unnecessary: '+current.ssl?.status);process.exit(0);}
+          if(current.ssl.type!=='dv'||!['txt','http','email'].includes(current.ssl.method))throw Error('Unexpected existing certificate configuration');
+          const ssl={method:current.ssl.method,type:current.ssl.type};
+          if(current.ssl.settings!=null)ssl.settings=current.ssl.settings;
+          const updated=await api(path,'PATCH',{ssl});
+          if(updated.hostname!==hostname)throw Error('Unexpected validation response');
+          console.log('DCV_RESTART='+JSON.stringify({hostname,status:updated.status,sslStatus:updated.ssl?.status,method:updated.ssl?.method,validationErrors:updated.ssl?.validation_errors?.length||0}));
+          const check=await api(path);
+          console.log('DCV_READBACK='+JSON.stringify({hostname,status:check.status,sslStatus:check.ssl?.status,method:check.ssl?.method}));
+          NODE
