@@ -51,9 +51,12 @@ function fixture(path) {
   if (path.endsWith('/admin/connections')) return { ok: true, readiness: { ctrader: { configured: true }, mt5: { bridge: { configured: true }, cloud: { configured: false } } } };
   if (path.endsWith('/admin/accounts')) return { ok: true, accounts };
   if (path.endsWith('/admin/workspace')) return { ok: true, workspace: { id: 'test-workspace', name: 'Fixture workspace' } };
-  if (path.endsWith('/admin/sources')) return { ok: true, sources: [] };
-  if (path.endsWith('/admin/destinations')) return { ok: true, destinations: [] };
-  if (path.endsWith('/admin/templates')) return { ok: true, templates: [] };
+  if (path.endsWith('/admin/sources')) return { ok: true, sources: [{id:'source-1',displayName:'Source one',providerType:'telegram_bot_api',enabled:true}] };
+  if (path.endsWith('/admin/destinations')) return { ok: true, destinations: [{id:'dest-1',destinationType:'telegram',displayName:'Channel one',destinationRef:'-100123456',credentialConnectionId:'bot-1',templateId:'template-1',settings:{formattingMode:'clean'},enabled:true}] };
+  if (path.endsWith('/admin/templates')) return { ok: true, templates: [{id:'template-1',templateName:'Template one',formattingMode:'clean'}] };
+  if(path.endsWith('/admin/sources/source-1/feeds')) return {ok:true,feeds:[{id:'feed-1',displayName:'Feed one',providerFeedId:'-1001',isActive:true},{id:'feed-2',displayName:'Old feed',providerFeedId:'-1002',isActive:false}]};
+  if(path.endsWith('/admin/destination-connections')) return {ok:true,destinationConnections:[{id:'bot-1',providerType:'telegram_bot_api',displayName:'Saved bot',enabled:true}]};
+  if(path.endsWith('/admin/logical-routes')) return {ok:true,logicalRoutes:[{logicalRouteKey:'route-1',sourceConnectionId:'source-1',destinationId:'dest-1',routeName:'Existing route',routeIds:['row-1'],mode:'selective',selectedFeedIds:['feed-1','feed-2'],filters:{allowedCanonicalSymbols:['EURUSD'],customRule:'preserve'},enabled:true}]};
   if (path.endsWith('/admin/routes')) return { ok: true, routes: [] };
   if (path.endsWith('/admin/members')) return { ok: true, members: [] };
   if (path.endsWith('/admin/ai-providers')) return { ok: true, providers: [] };
@@ -154,6 +157,25 @@ try {
   assert.ok(observed.accountButtons.filter(a => a.id.startsWith('ctrader')).every(a =>
     !a.actionButtons.includes('Regenerate connection token')), 'non-MT5 cards must not expose MT5 token actions');
   assert.ok(observed.mutations < 200, 'mutation observers must settle promptly');
+  await page.setViewportSize({width:390,height:844});
+  await page.locator('[data-view="routing"]').first().click();
+  await page.locator('#granularExistingRoute option[value="route-1"]').waitFor({state:'attached'});
+  await page.locator('#granularExistingRoute').selectOption('route-1');
+  assert.equal(await page.locator('#granularRouteSource').inputValue(),'source-1');
+  assert.equal(await page.locator('#granularRouteDestination').inputValue(),'dest-1');
+  assert.equal(await page.locator('#granularRouteFeeds [data-route-feed="feed-1"]').isChecked(),true);
+  assert.equal(await page.locator('#granularRouteFeeds [data-route-feed="feed-2"]').isChecked(),true);
+  await page.locator('#granularExistingTelegramDestination').selectOption('dest-1');
+  assert.equal(await page.locator('#granularEndpointBotConnection').inputValue(),'bot-1');
+  assert.equal(await page.locator('#granularTelegramDestinationChat').inputValue(),'-100123456');
+  assert.equal(await page.locator('#granularTelegramTemplate').inputValue(),'template-1');
+  await page.locator('#granularReload').click();
+  await page.waitForFunction(()=>document.getElementById('granularLoadStatus').textContent==='Routing settings loaded.');
+  assert.equal(await page.locator('#granularRouteSource').inputValue(),'source-1');
+  assert.equal(await page.locator('#granularRouteDestination').inputValue(),'dest-1');
+  assert.equal(await page.locator('#granularEndpointBotConnection').inputValue(),'bot-1');
+  await page.screenshot({path:artifacts+'/routing-mobile.png',fullPage:true,timeout:7000});
+  console.log('ROUTING_MOBILE_EDITOR=PASS');
   assert.deepEqual(failures, [], 'browser script errors must not be swallowed');
   console.log('CONNECTED_ACCOUNT_BROWSER=PASS');
 } finally {
