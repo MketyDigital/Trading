@@ -144,3 +144,5 @@ test('empty D1 passive replay never opens a Hyperdrive connection', async () => 
   assert.equal(closures,0);
  }finally{setup.sqlite.close();}
 });
+
+test('explicit D1 passive-only pause leaves all live domain state and checkpoints untouched',async()=>{const s=makeRuntime({poisonEvent:true});try{const runtime=await createTradingReplicationRuntime({DB:new LocalD1(s.sqlite),TRADING_STORAGE_AUTHORITY:'d1',TRADING_PASSIVE_REPLICATION_PAUSED:'true'});assert.deepEqual(await runtime.run(),{authority:'d1',direction:'d1_to_postgres',ok:true,skipped:true,reason:'PASSIVE_REBASELINE_PAUSED'});assert.equal(s.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_checkpoints').get().n,0);assert.equal(s.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n,1);assert.equal(s.sqlite.prepare('SELECT writes_fenced FROM trading_storage_control').get().writes_fenced,0);await runtime.close();}finally{s.sqlite.close()}});
