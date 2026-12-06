@@ -59,6 +59,9 @@ async function verifyD1(db,epoch,source){
  if(r?.active_authority!==source||Number(r.authority_epoch)!==epoch||Number(r.writes_fenced)!==(source==='postgres'?1:0))throw Error('D1 standby authority mismatch');
 }
 const d1Rows=async(db,sql,args=[])=>{const result=await db.prepare(sql).bind(...args).all();if(result.success===false||!Array.isArray(result.results))throw Error('D1 standby read failed');return result.results;};
+// Select existing parents before children, and missing children before parents,
+// across page boundaries as well as within each page. Never skip a blocked row.
+const orderSql=kind=>{const cases=tables.map((t,i)=>{const spec=dirtyTableSpec(t);const name=kind==='d1'?quote(spec.source):qualified(spec.target);const key=kind==='d1'?'CAST('+quote(spec.key)+' AS TEXT)':quote(spec.key)+'::text';return `WHEN '${t}' THEN CASE WHEN EXISTS(SELECT 1 FROM ${name} WHERE ${key}=k.row_key) THEN ${i} ELSE ${2*tables.length-i} END`;});return 'CASE k.table_name '+cases.join(' ')+' ELSE 999 END,k.row_key';};
 const ordered=rows=>[...rows].sort((a,b)=>a.row===null&&b.row!==null?1:a.row!==null&&b.row===null?-1:a.row===null?tables.indexOf(b.tableName)-tables.indexOf(a.tableName):tables.indexOf(a.tableName)-tables.indexOf(b.tableName));
 
 // Target PostgreSQL transaction serializes source reads and writes. Read
@@ -69,7 +72,7 @@ export async function syncD1StandbyBatch({db,postgresDatabase,authorityEpoch,lim
  const applied=await postgresDatabase.transaction(async query=>{
   await verifyPg(query,authorityEpoch,'d1');await verifyD1(db,authorityEpoch,'d1');
   const definitions=await loadStandbyDefinitions(query);
-  const keys=await d1Rows(db,'SELECT authority_epoch AS authorityEpoch,table_name AS tableName,row_key AS rowKey,change_token AS changeToken FROM trading_standby_dirty_keys WHERE authority_epoch=? ORDER BY table_name,row_key LIMIT ?',[authorityEpoch,limit]);
+  const keys=await d1Rows(db,'SELECT authority_epoch AS authorityEpoch,table_name AS tableName,row_key AS rowKey,change_token AS changeToken FROM trading_standby_dirty_keys k WHERE authority_epoch=? ORDER BY '+orderSql('d1')+' LIMIT ?',[authorityEpoch,limit]);
   const rows=[];
   for(const k of keys){const spec=dirtyTableSpec(k.tableName);const row=await db.prepare('SELECT * FROM '+quote(spec.source)+' WHERE '+quote(spec.key)+'=?').bind(k.rowKey).first();rows.push({...k,authorityEpoch,row:row??null});}
   for(const k of ordered(rows)){const st=standbyRowStatement({table:k.tableName,row:k.row,key:k.rowKey,definitions,target:'postgres'});await query(st.sql,st.values);}
@@ -89,7 +92,7 @@ export async function syncPostgresStandbyBatch({db,postgresDatabase,authorityEpo
  return postgresDatabase.transaction(async query=>{
   await verifyPg(query,authorityEpoch,'postgres');await verifyD1(db,authorityEpoch,'postgres');
   const definitions=await loadStandbyDefinitions(query);
-  const keys=(await query('SELECT authority_epoch::integer AS "authorityEpoch",table_name AS "tableName",row_key AS "rowKey",change_token AS "changeToken" FROM trading_storage.standby_dirty_keys WHERE authority_epoch=$1 ORDER BY table_name,row_key LIMIT $2',[authorityEpoch,limit])).rows;
+  const keys=(await query('SELECT authority_epoch::integer AS "authorityEpoch",table_name AS "tableName",row_key AS "rowKey",change_token AS "changeToken" FROM trading_storage.standby_dirty_keys k WHERE authority_epoch=$1 ORDER BY '+orderSql('postgres')+' LIMIT $2',[authorityEpoch,limit])).rows;
   const rows=[];
   for(const k of keys){const spec=dirtyTableSpec(k.tableName);const row=(await query('SELECT * FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+'=$1',[k.rowKey])).rows[0]??null;rows.push({...k,row});}
   if(!rows.length)return {selected:0,acknowledged:0};
