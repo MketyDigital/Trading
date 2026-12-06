@@ -21,11 +21,11 @@ function fixture(){
  db.prepare("INSERT INTO operation_journal(id,workspace_id,evidence_key,correlation_id,stage,operation,status,observed_at) VALUES('log-old','ws','old','old','INGRESS','notice','SUCCEEDED',?),('log-recent','ws','recent','recent','INGRESS','notice','SUCCEEDED',?),('log-uncertain','ws','uncertain','uncertain','BROKER_EXECUTION','execute','UNCERTAIN',?)").run(old,recent,old);
  return db;
 }
-const run=db=>Object.fromEntries(RETENTION_STEPS.map(step=>[step.table,Number(db.prepare(historyMutationSql(step)).run(cutoff,0,9999).changes)]));
+const run=db=>Object.fromEntries(RETENTION_STEPS.map(step=>[step.table,Number(db.prepare(historyMutationSql(step)).run({'?1':cutoff,'?2':0,'?3':9999}).changes)]));
 test('five-day cleanup protects all live state, unresolved delivery, recent revisions and credentials',()=>{const db=fixture();try{
  assert.deepEqual(run(db),Object.fromEntries(RETENTION_STEPS.map(x=>[x.table,0])));
  db.prepare("INSERT INTO trading_replication_checkpoints VALUES(?,'d1_to_postgres',1,500,?)").run(RETIRED_HISTORY_CONSUMER,recent);
- for(const step of RETENTION_STEPS)assert.equal(typeof db.prepare(historyCandidateSql(step)).get(cutoff,0,9999).n,'number');
+ for(const step of RETENTION_STEPS)assert.equal(typeof db.prepare(historyCandidateSql(step)).get({'?1':cutoff,'?2':0,'?3':9999}).n,'number');
  const changed=run(db);assert.deepEqual(changed,{operation_journal:1,position_groups:1,trading_events:1,trading_event_revisions:1,destination_deliveries:1});
  assert.equal(db.prepare("SELECT COUNT(*) n FROM position_legs WHERE id='l-old'").get().n,0);
  assert.equal(db.prepare("SELECT COUNT(*) n FROM position_groups").get().n,3);
