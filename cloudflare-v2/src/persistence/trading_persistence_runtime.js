@@ -1,3 +1,4 @@
+import {RETIRED_HISTORY_CONSUMER} from './d1_history_retirement.js';
 import { resolveTradingStorageAuthority } from './trading_storage_authority.js';
 import { createPostgresTradingDatabase } from './postgres_database.js';
 import { createTradingAccessCodeRepository } from './trading_access_code_repository.js';
@@ -30,6 +31,10 @@ import { createTradingWorkspaceAccessRepository } from './trading_workspace_acce
  */
 export async function createTradingPersistenceRuntime(env = {}, { postgresDatabase: suppliedDatabase, ClientClass, masterKey = env.TRADING_MASTER_KEY } = {}) {
   const authority = resolveTradingStorageAuthority(env);
+  if(authority.kind==='postgres'&&env.DB?.prepare){
+    const retired=await env.DB.prepare("SELECT 1 AS retired FROM trading_replication_checkpoints WHERE consumer=? AND direction='d1_to_postgres' LIMIT 1").bind(RETIRED_HISTORY_CONSUMER).first();
+    if(retired)throw Error('PostgreSQL standby requires a verified new baseline after D1 history retirement');
+  }
   if (!masterKey) throw new Error('TRADING_MASTER_KEY is required for encrypted trading data access');
   let postgresDatabase = suppliedDatabase || null;
   let ownsPostgresDatabase = false;
