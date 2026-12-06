@@ -17,9 +17,10 @@ export function isRedundantOperationNotice(row={}){
  if(get(row,'trade_account_id','tradeAccountId')||get(row,'position_group_id','positionGroupId')||get(row,'destination_id','destinationId')||get(row,'connector_id','connectorId'))return false;
  if(row.stage==='DESTINATION'){
   const d=row.details;
-  if(d&&typeof d==='object'&&(Number(d.failed||0)>0||Number(d.rejected||0)>0||Number(d.blocked||0)>0))return false;
+  if(d&&typeof d==='object'&&(Number(d.failed??0)!==0||Number(d.rejected??0)!==0||Number(d.blocked??0)!==0))return false;
  }
- return ROUTINE[row.stage]?.[row.operation]?.includes(row.status)===true;
+ const statuses=ROUTINE[row.stage]?.[row.operation];
+ return Array.isArray(statuses)&&statuses.includes(row.status);
 }
 const routineSql=Object.entries(ROUTINE).flatMap(([stage,operations])=>Object.entries(operations).map(([operation,statuses])=>`(stage='${stage}' AND operation='${operation}' AND status IN (${statuses.map(status=>"'"+status+"'").join(',')}))`)).join(' OR ');
 export const REDUNDANT_NOTICE_SQL = `trading_event_id IS NOT NULL AND length(trim(trading_event_id))>0
