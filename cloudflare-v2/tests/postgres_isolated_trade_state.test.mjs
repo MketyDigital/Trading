@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
+import {installD1StandbyCapture,runD1StandbyBootstrapStep,verifyD1StandbyCandidatePage} from '../src/persistence/trading_standby_bootstrap.js';
 import {syncD1StandbyBatch,syncPostgresStandbyBatch,seedD1StandbyTable,verifyD1StandbyParityPage} from '../src/persistence/trading_standby_transfer.js';
 import { randomUUID } from 'node:crypto';
 import { d1DirtyCaptureDDL,postgresDirtyCaptureDDL, acknowledgePostgresDirty } from '../src/persistence/trading_dirty_keys.js';
@@ -88,7 +89,7 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
       const dir=new URL('../db/d1-migrations/',import.meta.url);
       for(const file of readdirSync(dir).filter(x=>x.endsWith('.sql')).sort())sqlite.exec(readFileSync(new URL(file,dir),'utf8'));
       sqlite.exec('PRAGMA foreign_keys=ON');for(const ddl of d1DirtyCaptureDDL())sqlite.exec(ddl);
-      const adapter={prepare(sql){return{bind(...args){return{sql,args,first:async()=>sqlite.prepare(sql).get(...args)??null,all:async()=>({success:true,results:sqlite.prepare(sql).all(...args)})}},first:async()=>sqlite.prepare(sql).get()??null}},async batch(stmts){sqlite.exec('BEGIN');try{const results=stmts.map(({sql,args})=>{const stmt=sqlite.prepare(sql);if(/^SELECT/i.test(sql))return{success:true,results:stmt.all(...args)};return{success:true,meta:{changes:Number(stmt.run(...args).changes)}}});sqlite.exec('COMMIT');return results;}catch(e){sqlite.exec('ROLLBACK');throw e;}}};
+      const adapter={prepare(sql){return{sql,args:[],bind(...args){return{sql,args,first:async()=>sqlite.prepare(sql).get(...args)??null,all:async()=>({success:true,results:sqlite.prepare(sql).all(...args)})}},first:async()=>sqlite.prepare(sql).get()??null}},async batch(stmts){sqlite.exec('BEGIN');try{const results=stmts.map(({sql,args})=>{const stmt=sqlite.prepare(sql);if(/^SELECT/i.test(sql))return{success:true,results:stmt.all(...args)};return{success:true,meta:{changes:Number(stmt.run(...args).changes)}}});sqlite.exec('COMMIT');return results;}catch(e){sqlite.exec('ROLLBACK');throw e;}}};
       // PG -> D1: use a genuine workspace row and existing schema definitions.
       sqlite.exec("UPDATE trading_storage_control SET active_authority='postgres',authority_epoch=3,writes_fenced=1");
       await db.query("UPDATE trading_storage.trading_workspace_access SET display_name='reverse synced' WHERE id=$1",[workspaceId]);
@@ -113,6 +114,20 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
       await assert.rejects(()=>verifyD1StandbyParityPage({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'trading_workspace_access'}),/parity row count mismatch/);
       assert.deepEqual(await syncD1StandbyBatch({db:adapter,postgresDatabase:db,authorityEpoch:4}),{selected:2,acknowledged:2});
       assert.equal((await verifyD1StandbyParityPage({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'trading_workspace_access'})).count,1);
+      const initial=await installD1StandbyCapture({db:adapter,authorityEpoch:4});
+      assert.equal(initial.installed,true);
+      let phase='seed';
+      for(let i=0;i<100&&phase!=='candidate';i++){
+        const step=await runD1StandbyBootstrapStep({db:adapter,postgresDatabase:db,authorityEpoch:4});
+        phase=step.phase;assert.equal(step.promotionReady,false);
+      }
+      assert.equal(phase,'candidate');
+      assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM trading_standby_dirty_keys').get().n,0);
+      assert.equal((await verifyD1StandbyCandidatePage({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'trading_workspace_access'})).count,1);
+      assert.equal(Number((await db.query('SELECT COUNT(*) n FROM trading_storage.position_groups')).rows[0].n),0);
+      await installD1StandbyCapture({db:adapter,authorityEpoch:4});
+      assert.equal(sqlite.prepare('SELECT phase FROM trading_standby_bootstrap WHERE authority_epoch=4').get().phase,'candidate');
+
 
     }finally{sqlite.close();}
   }finally{await db.close();}
