@@ -79,7 +79,7 @@ async function verifyD1(db,epoch,source){
 const d1Rows=async(db,sql,args=[])=>{const result=await db.prepare(sql).bind(...args).all();if(result.success===false||!Array.isArray(result.results))throw Error('D1 standby read failed');return result.results;};
 // Select existing parents before children, and missing children before parents,
 // across page boundaries as well as within each page. Never skip a blocked row.
-const orderSql=kind=>{const cases=tables.map((t,i)=>{const spec=dirtyTableSpec(t);const name=kind==='d1'?quote(spec.source):qualified(spec.target);const key=kind==='d1'?'CAST('+quote(spec.key)+' AS TEXT)':quote(spec.key)+'::text';return `WHEN '${t}' THEN CASE WHEN EXISTS(SELECT 1 FROM ${name} WHERE ${key}=k.row_key) THEN ${i} ELSE ${2*tables.length-i} END`;});return 'CASE k.table_name '+cases.join(' ')+' ELSE 999 END,k.row_key';};
+const orderSql=kind=>{const cases=tables.map((t,i)=>{const spec=dirtyTableSpec(t);const name=kind==='d1'?quote(spec.source):qualified(spec.target);const key=kind==='d1'?quote(spec.key):quote(spec.key)+'::text';return `WHEN '${t}' THEN CASE WHEN EXISTS(SELECT 1 FROM ${name} WHERE ${key}=k.row_key) THEN ${i} ELSE ${2*tables.length-i} END`;});return 'CASE k.table_name '+cases.join(' ')+' ELSE 999 END,k.row_key';};
 const ordered=rows=>[...rows].sort((a,b)=>a.row===null&&b.row!==null?1:a.row!==null&&b.row===null?-1:a.row===null?tables.indexOf(b.tableName)-tables.indexOf(a.tableName):tables.indexOf(a.tableName)-tables.indexOf(b.tableName));
 
 // Target PostgreSQL transaction serializes source reads and writes. Read
@@ -91,10 +91,33 @@ export async function syncD1StandbyBatch({db,postgresDatabase,authorityEpoch,lim
   await verifyPg(query,authorityEpoch,'d1');await verifyD1(db,authorityEpoch,'d1');
   const definitions=await loadStandbyDefinitions(query);
   const keys=await d1Rows(db,'SELECT authority_epoch AS authorityEpoch,table_name AS tableName,row_key AS rowKey,change_token AS changeToken FROM trading_standby_dirty_keys k WHERE authority_epoch=? ORDER BY '+orderSql('d1')+' LIMIT ?',[authorityEpoch,limit]);
-  const rows=[];
-  for(const k of keys){const spec=dirtyTableSpec(k.tableName);const row=await db.prepare('SELECT * FROM '+quote(spec.source)+' WHERE '+quote(spec.key)+'=?').bind(k.rowKey).first();rows.push({...k,authorityEpoch,row:row??null});}
-  for(const k of ordered(rows)){const st=standbyRowStatement({table:k.tableName,row:k.row,key:k.rowKey,definitions,target:'postgres'});await query(st.sql,st.values);}
-  for(const k of rows){const spec=dirtyTableSpec(k.tableName),r=(await query('SELECT '+pgProjection(definitions[k.tableName])+' FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+'=$1',[k.rowKey])).rows[0]??null;assertStandbyParityRow(k.tableName,k.row,r,definitions);}
+  if(!keys.length)return [];
+  // One atomic D1 read batch, then set-based PostgreSQL writes/readbacks.
+  // The selected token remains the acknowledgement CAS even if a newer
+  // source mutation arrives during the transfer.
+  const reads=await db.batch(keys.map(k=>{const spec=dirtyTableSpec(k.tableName);return db.prepare('SELECT * FROM '+quote(spec.source)+' WHERE '+quote(spec.key)+'=?').bind(k.rowKey);}));
+  if(!Array.isArray(reads)||reads.length!==keys.length||reads.some(x=>x.success===false||!Array.isArray(x.results)||x.results.length>1))throw Error('D1 standby read batch failed');
+  const rows=keys.map((k,i)=>({...k,authorityEpoch,row:reads[i].results[0]??null}));
+  const groups=new Map();
+  for(const k of ordered(rows)){const id=k.tableName+':'+(k.row===null?'delete':'upsert');if(!groups.has(id))groups.set(id,[]);groups.get(id).push(k);}
+  for(const group of groups.values()){
+   const table=group[0].tableName,spec=dirtyTableSpec(table),cols=definitions[table],target=qualified(spec.target),key=quote(spec.key);
+   const placeholders=group.map((_,i)=>'$'+(i+1));
+   if(group[0].row===null)await query('DELETE FROM '+target+' WHERE '+key+' IN ('+placeholders.join(',')+')',group.map(k=>k.rowKey));
+   else{
+    const values=group.flatMap(k=>standbyRowStatement({table,row:k.row,key:k.rowKey,definitions,target:'postgres'}).values);
+    const fields=cols.map(c=>quote(c.name));
+    const tuples=group.map((_,i)=>'('+cols.map((_,j)=>'$'+(i*cols.length+j+1)).join(',')+')');
+    const updates=cols.filter(c=>c.name!==spec.key).map(c=>quote(c.name)+'=excluded.'+quote(c.name));
+    await query('INSERT INTO '+target+' ('+fields.join(',')+') VALUES '+tuples.join(',')+' ON CONFLICT ('+key+') '+(updates.length?'DO UPDATE SET '+updates.join(','):'DO NOTHING'),values);
+   }
+  }
+  for(const table of new Set(rows.map(k=>k.tableName))){
+   const spec=dirtyTableSpec(table),expected=rows.filter(k=>k.tableName===table),placeholders=expected.map((_,i)=>'$'+(i+1));
+   const readback=(await query('SELECT '+pgProjection(definitions[table])+' FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+' IN ('+placeholders.join(',')+')',expected.map(k=>k.rowKey))).rows;
+   const actual=new Map(readback.map(row=>[String(row[spec.key]),row]));
+   for(const k of expected)assertStandbyParityRow(table,k.row,actual.get(k.rowKey)??null,definitions);
+  }
   await verifyD1(db,authorityEpoch,'d1');return rows;
  });
  let acknowledged=0;
