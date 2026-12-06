@@ -22,9 +22,16 @@ try{
  const result=spawnSync('npx',['--no-install','wrangler','deploy','--config',config,'--secrets-file',secrets],{cwd:'cloudflare-v2',encoding:'utf8',timeout:120000,stdio:['ignore','pipe','pipe']});
  if(result.status!==0)throw Error('Temporary probe deployment failed');
  fs.unlinkSync(secrets);stage='read_only_probe';
- const response=await fetch('https://'+name+'.'+sub.subdomain+'.workers.dev',{method:'POST',headers:{Authorization:'Bearer '+secret},redirect:'error',signal:AbortSignal.timeout(120000)});
- if(!response.ok)throw Error('Probe HTTP '+response.status);
- const proof=await response.json();
+ let proof=null,lastStatus=0;
+ for(let i=0;i<8;i++){
+  const response=await fetch('https://'+name+'.'+sub.subdomain+'.workers.dev',{method:'POST',headers:{Authorization:'Bearer '+secret},redirect:'error',signal:AbortSignal.timeout(40000)});
+  lastStatus=response.status;
+  if(response.ok){proof=await response.json();if(proof?.ok===true||!['08006','08001','UNKNOWN'].includes(proof?.code))break;}
+  else if(![404,502,503,504].includes(response.status))break;
+  console.log('Temporary standby probe startup/connection retry: '+(i+1)+'/8');
+  if(i<7)await new Promise(resolve=>setTimeout(resolve,4000));
+ }
+ if(!proof)throw Error('Probe HTTP '+lastStatus);
  if(proof.ok!==true){report.probe={stage:String(proof.stage||'unknown'),code:String(proof.code||'unknown')};throw Error('Standby proof failed');}
  report={...report,...proof,fileSize:db.file_size,ok:true};
 }catch(e){report.stage=stage;report.failure=/^(Cloudflare HTTP \d+|Probe HTTP \d+|[A-Za-z ]{1,80})$/.test(e.message)?e.message:'Probe failed';}
