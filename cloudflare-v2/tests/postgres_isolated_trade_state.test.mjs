@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
-import {syncD1StandbyBatch,syncPostgresStandbyBatch} from '../src/persistence/trading_standby_transfer.js';
+import {syncD1StandbyBatch,syncPostgresStandbyBatch,seedD1StandbyTable,verifyD1StandbyParityPage} from '../src/persistence/trading_standby_transfer.js';
 import { randomUUID } from 'node:crypto';
 import { d1DirtyCaptureDDL,postgresDirtyCaptureDDL, acknowledgePostgresDirty } from '../src/persistence/trading_dirty_keys.js';
 import { createPostgresTradingDatabase } from '../src/persistence/postgres_database.js';
@@ -103,6 +103,17 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
       assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM trading_standby_dirty_keys').get().n,0);
       assert.equal(Number((await db.query('SELECT COUNT(*) n FROM trading_storage.standby_dirty_keys')).rows[0].n),0);
       await assert.rejects(()=>syncPostgresStandbyBatch({db:adapter,postgresDatabase:db,authorityEpoch:3}),/authority mismatch/);
+      // Existing target-only row and unchanged source row are both discovered
+      // by baseline seeding, without retaining a snapshot or event history.
+      const extra=randomUUID();
+      await db.query('INSERT INTO trading_storage.trading_workspace_access(id) VALUES($1)',[extra]);
+      const seed=await seedD1StandbyTable({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'trading_workspace_access'});
+      assert.equal(seed.selected,2);
+      assert.equal(seed.sourceDone,true);assert.equal(seed.targetDone,true);
+      await assert.rejects(()=>verifyD1StandbyParityPage({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'trading_workspace_access'}),/parity row count mismatch/);
+      assert.deepEqual(await syncD1StandbyBatch({db:adapter,postgresDatabase:db,authorityEpoch:4}),{selected:2,acknowledged:2});
+      assert.equal((await verifyD1StandbyParityPage({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'trading_workspace_access'})).count,1);
+
     }finally{sqlite.close();}
   }finally{await db.close();}
 });
