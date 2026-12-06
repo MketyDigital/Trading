@@ -18,6 +18,9 @@ if(control?.active_authority!=='d1'||Number(control.authority_epoch)!==1||Number
 const worker=await api('/workers/scripts/mkety-copier-engine/settings');
 const bindings=worker?.bindings||[];
 if(!bindings.some(x=>x.name==='DB'&&x.type==='d1'&&x.id===id)||!bindings.some(x=>x.name==='TRADING_STORAGE_AUTHORITY'&&x.text==='d1')||!bindings.some(x=>x.name==='TRADING_D1_HISTORY_RETIREMENT_CAPABLE'&&x.text==='true')||!bindings.some(x=>x.name==='TRADING_PERSIST_OPERATION_LOGS'&&x.text==='false'))throw Error('Verified retirement-aware production Worker required');
+// Fail closed if a later schema adds a dependency on the logs being removed.
+const dependencies=(await q("SELECT name FROM sqlite_schema WHERE type IN ('table','trigger') AND name NOT IN ('operation_journal','trading_replication_journal') AND (instr(lower(coalesce(sql,'')),'references operation_journal')>0 OR instr(lower(coalesce(sql,'')),'references \"operation_journal\"')>0 OR instr(lower(coalesce(sql,'')),'references trading_replication_journal')>0 OR instr(lower(coalesce(sql,'')),'references \"trading_replication_journal\"')>0 OR (type='trigger' AND (instr(lower(coalesce(sql,'')),'operation_journal')>0 OR instr(lower(coalesce(sql,'')),'trading_replication_journal')>0)))")).results;
+if(dependencies.length)throw Error('Unexpected dependency on disposable logs');
 const mode=process.env.TRADING_HISTORY_MODE;
 if(!['activate','maintain','preview'].includes(mode))throw Error('Explicit retention mode required');
 const apply=mode!=='preview';
@@ -36,6 +39,8 @@ if(apply&&!retired)throw Error('No authorized history retirement marker');
 const through=Number(retired?.last_sequence||0);
 if(!Number.isSafeInteger(through)||through<0)throw Error('Invalid retired watermark');
 const report={mode,cutoff,retiredThrough:through,before:identity.file_size,journalDeleted:0,expiredClaims:0,domain:{}};
+// Clear the diagnostics first so the main storage sweep cannot delay their removal.
+if(apply){const step=RETENTION_STEPS[0];const hi=Number((await one('SELECT COALESCE(MAX(rowid),0) AS n FROM operation_journal')).n);if(!Number.isSafeInteger(hi)||hi<0)throw Error('Invalid diagnostic watermark');let removed=0;for(let cursor=0;cursor<hi;cursor+=5000){const x=await q(historyMutationSql(step),[cutoff,cursor,Math.min(cursor+5000,hi)]);const n=Number(x.meta?.changes);if(!Number.isSafeInteger(n)||n<0||n>5000)throw Error('Unexpected diagnostic mutation count');removed+=n;}const remaining=Number((await one('SELECT COUNT(*) AS n FROM operation_journal')).n);report.domain.operation_journal={action:'delete',changed:removed,remaining};console.log('Operation logs removed: '+JSON.stringify(report.domain.operation_journal));}
 if(apply){
  // The journal is independent of genuine domain tables. Preserve all new
  // repair claims until they expire; never reset the sequence counter.
@@ -62,6 +67,7 @@ if(apply){
  await q("DELETE FROM trading_replication_quarantine WHERE direction='d1_to_postgres' AND authority_epoch=1 AND sequence<=? AND "+auth+" AND "+marker,[through]);
 }
 for(const step of RETENTION_STEPS){
+ if(apply&&step.table==='operation_journal')continue;
  const hi=Number((await one('SELECT COALESCE(MAX(rowid),0) AS n FROM '+step.table)).n);if(!Number.isSafeInteger(hi)||hi<0)throw Error('Invalid history range');
  let cursor=0,changed=0,eligible=0;
  while(cursor<hi){
