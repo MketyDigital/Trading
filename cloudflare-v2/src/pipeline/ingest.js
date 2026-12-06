@@ -185,6 +185,9 @@ export async function ingestTradingEvent({
   const reservation = await eventStore.reserve(reservationRow);
 
   if (reservation?.duplicate) {
+    // A retained identity for expired history must never initiate revision,
+    // interpretation, or duplicate recovery execution.
+    if (reservation.retired === true) return {ok:true,duplicate:true,recoveryReady:false,eventId:reservation.eventId??null};
     if (revisionKey && typeof eventStore.reserveRevision === 'function' && reservation.eventId) {
       const revisionReservation = await eventStore.reserveRevision(revisionReservationRow({
         source,
