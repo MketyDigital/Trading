@@ -144,3 +144,5 @@ test('empty D1 passive replay never opens a Hyperdrive connection', async () => 
   assert.equal(closures,0);
  }finally{setup.sqlite.close();}
 });
+
+test('retired history invalidates the standby and does not acknowledge old sequences',async()=>{const s=makeRuntime({poisonEvent:true});try{s.sqlite.exec("INSERT INTO trading_replication_checkpoints VALUES('trading-d1-only-retired-history-v1','d1_to_postgres',1,1,CURRENT_TIMESTAMP)");const runtime=await s.create();const result=await runtime.run();assert.equal(result.reason,'PASSIVE_REBASELINE_REQUIRED');assert.equal(result.retiredThrough,1);assert.equal(s.sqlite.prepare("SELECT COUNT(*) n FROM trading_replication_checkpoints WHERE consumer='trading-passive-replica-v1'").get().n,0);assert.equal(s.sqlite.prepare("SELECT writes_fenced FROM trading_storage_control").get().writes_fenced,0);await runtime.close()}finally{s.sqlite.close()}});
