@@ -6,7 +6,7 @@ function safeObject(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
-function normalizeFeedRow(row = {}) {
+export function normalizeFeedRow(row = {}) {
   return {
     id: text(row.id),
     workspaceId: text(row.workspace_id ?? row.workspaceId),
