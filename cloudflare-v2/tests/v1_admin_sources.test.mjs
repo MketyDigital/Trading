@@ -210,3 +210,4 @@ test('unknown methods and malformed default requests fail closed without source 
   assert.equal(badDefault.status, 400);
   assert.deepEqual(store.calls, []);
 });
+test('source feed admin response normalizes raw D1 rows and already-normalized rows',async()=>{const store=makeStore();store.listSourceFeeds=async(ws,id)=>{assert.equal(ws,'ws-1');assert.equal(id,'src-a');return [{id:'feed-d1',workspace_id:ws,source_connection_id:id,provider_feed_id:'-100123',display_name:'Gold Room',is_active:1},{id:'feed-normal',workspaceId:ws,sourceConnectionId:id,providerFeedId:'-100456',displayName:null,isActive:false}];};const response=await authorizedRequest(request('/api/v1/admin/sources/src-a/feeds'),store);assert.equal(response.status,200);const body=await response.json();assert.deepEqual(body.feeds.map(f=>[f.id,f.providerFeedId,f.displayName,f.isActive]),[['feed-d1','-100123','Gold Room',true],['feed-normal','-100456',null,false]]);});
