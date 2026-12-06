@@ -1,4 +1,4 @@
-import {readHistoryRetirement} from './d1_history_retirement.js';
+import {readHistoryRetirement,retiredHistoryExistsSql} from './d1_history_retirement.js';
 import { D1ReplicationJournal } from './d1_replication_journal.js';
 import { PostgresReplicationJournal } from './postgres_replication_journal.js';
 import { replayReplicationPage, ReplicationPageApplyError } from './replication_runner.js';
@@ -32,6 +32,7 @@ async function saveCheckpoint(authority, postgresDatabase, { direction, authorit
         SELECT 1 FROM trading_storage_control
         WHERE singleton_id = 1 AND active_authority = 'd1' AND authority_epoch = ? AND writes_fenced = 0
       )
+      AND NOT (${retiredHistoryExistsSql(authorityEpoch)})
       ON CONFLICT (consumer, direction, authority_epoch) DO UPDATE SET
         last_sequence = MAX(last_sequence, excluded.last_sequence), updated_at = excluded.updated_at
     `).bind(CONSUMER, direction, authorityEpoch, sequence, new Date().toISOString(), authorityEpoch).run();
@@ -105,6 +106,7 @@ async function recordReplicationHealth(authority, postgresDatabase, { direction,
     const result = await authority.binding.prepare(`
       INSERT INTO trading_replication_health(consumer,direction,authority_epoch,source_sequence,applied_sequence,last_success_at,last_error_at,last_error_code,updated_at)
       SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=? AND writes_fenced=0)
+      AND NOT (${retiredHistoryExistsSql(authority.authorityEpoch)})
       ON CONFLICT(consumer,direction,authority_epoch) DO UPDATE SET source_sequence=excluded.source_sequence,
         applied_sequence=excluded.applied_sequence,last_success_at=COALESCE(excluded.last_success_at,trading_replication_health.last_success_at),
         last_error_at=COALESCE(excluded.last_error_at,trading_replication_health.last_error_at),last_error_code=excluded.last_error_code,updated_at=excluded.updated_at
