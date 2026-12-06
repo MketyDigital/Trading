@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';
+import {syncD1StandbyBatch,syncPostgresStandbyBatch,seedD1StandbyTable,verifyD1StandbyParityPage} from '../src/persistence/trading_standby_transfer.js';
 import { randomUUID } from 'node:crypto';
+import { d1DirtyCaptureDDL,postgresDirtyCaptureDDL, acknowledgePostgresDirty } from '../src/persistence/trading_dirty_keys.js';
 import { createPostgresTradingDatabase } from '../src/persistence/postgres_database.js';
 import { createTradingTradeStatePersistence } from '../src/persistence/trading_trade_state_repository.js';
 import { groupToPersistenceRows } from '../src/persistence/trade_state_mapping.js';
@@ -67,5 +70,50 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
     await applyTradingTradeStateReplicationEvent({direction:'d1_to_postgres',authorityEpoch:2,entityType:'trade_state_broker_observation',entityId:workspaceId+':replica-group:replica-leg',operation:'upsert',payload:{workspace_id:workspaceId,runtime_group_id:'replica-group',runtime_leg_id:'replica-leg',patch:{last_broker_observed_at:new Date(at+2000).toISOString(),last_broker_status:'ACTIVITY_CONFIRMED',broker_deal_ids:['exit-replica'],stop_loss:1.12}}},{targetAuthority,postgresDatabase:db});
     const row=(await db.query("SELECT broker_deal_ids,jsonb_typeof(broker_deal_ids) AS kind,stop_loss FROM trading_storage.position_legs WHERE runtime_leg_id='replica-leg'")).rows[0];
     assert.equal(row.kind,'array');assert.deepEqual(row.broker_deal_ids,['exit-replica']);assert.equal(Number(row.stop_loss),1.12);
+    // Candidate reverse capture is tested only in this disposable database.
+    for(const ddl of postgresDirtyCaptureDDL())await db.query(ddl);
+    await db.query("UPDATE trading_storage.trading_workspace_access SET display_name='passive' WHERE id=$1",[workspaceId]);
+    assert.equal(Number((await db.query('SELECT COUNT(*) n FROM trading_storage.standby_dirty_keys')).rows[0].n),0);
+    await db.query("UPDATE trading_storage.authority_control SET active_authority='postgres',authority_epoch=3,writes_fenced=false WHERE singleton_id=1");
+    await db.query("UPDATE trading_storage.trading_workspace_access SET display_name='first' WHERE id=$1",[workspaceId]);
+    const pending=async()=> (await db.query('SELECT authority_epoch::integer AS "authorityEpoch",table_name AS "tableName",row_key AS "rowKey",change_token AS "changeToken" FROM trading_storage.standby_dirty_keys WHERE row_key=$1',[workspaceId])).rows[0];
+    const first=await pending();
+    await db.query("UPDATE trading_storage.trading_workspace_access SET display_name='latest' WHERE id=$1",[workspaceId]);
+    assert.notEqual((await pending()).changeToken,first.changeToken);
+    assert.equal(await acknowledgePostgresDirty((sql,args)=>db.query(sql,args),first),false);
+    assert.equal(await acknowledgePostgresDirty((sql,args)=>db.query(sql,args),await pending()),true);
+    assert.equal(await pending(),undefined);
+    const sqlite=new DatabaseSync(':memory:');
+    try{
+      const dir=new URL('../db/d1-migrations/',import.meta.url);
+      for(const file of readdirSync(dir).filter(x=>x.endsWith('.sql')).sort())sqlite.exec(readFileSync(new URL(file,dir),'utf8'));
+      sqlite.exec('PRAGMA foreign_keys=ON');for(const ddl of d1DirtyCaptureDDL())sqlite.exec(ddl);
+      const adapter={prepare(sql){return{bind(...args){return{sql,args,first:async()=>sqlite.prepare(sql).get(...args)??null,all:async()=>({success:true,results:sqlite.prepare(sql).all(...args)})}},first:async()=>sqlite.prepare(sql).get()??null}},async batch(stmts){sqlite.exec('BEGIN');try{const results=stmts.map(({sql,args})=>{const stmt=sqlite.prepare(sql);if(/^SELECT/i.test(sql))return{success:true,results:stmt.all(...args)};return{success:true,meta:{changes:Number(stmt.run(...args).changes)}}});sqlite.exec('COMMIT');return results;}catch(e){sqlite.exec('ROLLBACK');throw e;}}};
+      // PG -> D1: use a genuine workspace row and existing schema definitions.
+      sqlite.exec("UPDATE trading_storage_control SET active_authority='postgres',authority_epoch=3,writes_fenced=1");
+      await db.query("UPDATE trading_storage.trading_workspace_access SET display_name='reverse synced' WHERE id=$1",[workspaceId]);
+      assert.deepEqual(await syncPostgresStandbyBatch({db:adapter,postgresDatabase:db,authorityEpoch:3}),{selected:1,acknowledged:1});
+      assert.equal(sqlite.prepare('SELECT display_name FROM trading_workspace_access WHERE id=?').get(workspaceId).display_name,'reverse synced');
+      // D1 -> PG in a higher epoch; all writes must stay fenced on PG.
+      await db.query("UPDATE trading_storage.authority_control SET active_authority='d1',authority_epoch=4,writes_fenced=true WHERE singleton_id=1");
+      sqlite.exec("UPDATE trading_storage_control SET active_authority='d1',authority_epoch=4,writes_fenced=0");
+      sqlite.prepare("UPDATE trading_workspace_access SET display_name=? WHERE id=?").run('forward synced',workspaceId);
+      assert.deepEqual(await syncD1StandbyBatch({db:adapter,postgresDatabase:db,authorityEpoch:4}),{selected:1,acknowledged:1});
+      assert.equal((await db.query('SELECT display_name FROM trading_storage.trading_workspace_access WHERE id=$1',[workspaceId])).rows[0].display_name,'forward synced');
+      assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM trading_standby_dirty_keys').get().n,0);
+      assert.equal(Number((await db.query('SELECT COUNT(*) n FROM trading_storage.standby_dirty_keys')).rows[0].n),0);
+      await assert.rejects(()=>syncPostgresStandbyBatch({db:adapter,postgresDatabase:db,authorityEpoch:3}),/authority mismatch/);
+      // Existing target-only row and unchanged source row are both discovered
+      // by baseline seeding, without retaining a snapshot or event history.
+      const extra=randomUUID();
+      await db.query('INSERT INTO trading_storage.trading_workspace_access(id) VALUES($1)',[extra]);
+      const seed=await seedD1StandbyTable({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'trading_workspace_access'});
+      assert.equal(seed.selected,2);
+      assert.equal(seed.sourceDone,true);assert.equal(seed.targetDone,true);
+      await assert.rejects(()=>verifyD1StandbyParityPage({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'trading_workspace_access'}),/parity row count mismatch/);
+      assert.deepEqual(await syncD1StandbyBatch({db:adapter,postgresDatabase:db,authorityEpoch:4}),{selected:2,acknowledged:2});
+      assert.equal((await verifyD1StandbyParityPage({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'trading_workspace_access'})).count,1);
+
+    }finally{sqlite.close();}
   }finally{await db.close();}
 });
