@@ -6,7 +6,7 @@ import {
 } from '../security/connection_credentials.js';
 import { encryptSecret } from '../security/secret_box.js';
 import { tradingViewTransportReadiness } from '../security/tradingview_transport.js';
-import { createSourceFeedStore } from '../sources/source_feed_store.js';
+import { createSourceFeedStore, normalizeFeedRow } from '../sources/source_feed_store.js';
 
 const SOURCE_SELECT = [
   'id', 'workspace_id', 'source_type', 'source_instance_id', 'display_name', 'is_active',
@@ -566,7 +566,7 @@ export async function handleAuthorizedV1AdminSourcesRequest(request, authorizati
       const source = await sourceStore.getSource(workspaceId, sourceId);
       if (!source) return json({ ok: false, reason: 'SOURCE_NOT_FOUND' }, 404);
       const feeds = await sourceStore.listSourceFeeds(workspaceId, sourceId);
-      return json({ ok: true, workspaceId, sourceId, feeds });
+      return json({ ok: true, workspaceId, sourceId, feeds: feeds.map(normalizeFeedRow) });
     } catch {
       return json({ ok: false, reason: 'SOURCE_FEED_LIST_FAILED' }, 503);
     }
