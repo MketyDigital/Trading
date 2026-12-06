@@ -9,14 +9,32 @@ const stable=x=>Array.isArray(x)?'['+x.map(stable).join(',')+']':x&&typeof x==='
 function assertEpoch(epoch){if(!Number.isSafeInteger(epoch)||epoch<1)throw Error('Invalid standby authority epoch');}
 function checkSize(limit){if(!Number.isInteger(limit)||limit<1||limit>50)throw Error('Invalid standby batch size');}
 function parseJson(v){return typeof v==='string'?JSON.parse(v):v;}
+function decimal(v){
+ const m=String(v).match(/^([+-]?)(\d+)(?:\.(\d*))?(?:e([+-]?\d+))?$/i);
+ if(!m||Math.abs(Number(m[4]||0))>1000)throw Error('Unsupported standby numeric precision');
+ const digits=(m[2]+(m[3]||'')).replace(/^0+/,'');if(!digits)return '0';
+ const stripped=digits.replace(/0+$/,'');
+ return (m[1]==='-'?'-':'')+stripped+'e'+(Number(m[4]||0)-(m[3]||'').length+digits.length-stripped.length);
+}
+function timestamp(v){
+ if(v instanceof Date){if(!Number.isFinite(v.getTime()))throw Error('Invalid standby timestamp');return v.toISOString();}
+ let text=String(v).replace(' ','T');if(!/(?:Z|[+-]\d\d(?::?\d\d)?)$/i.test(text))text+='Z';
+ text=text.replace(/([+-]\d\d)$/,'$1:00');
+ const fraction=text.match(/\.(\d+)/)?.[1]||'';
+ const date=new Date(text);if(!Number.isFinite(date.getTime())||fraction.length>6)throw Error('Invalid standby timestamp');
+ return date.toISOString().replace(/\.\d{3}Z$/,'.'+fraction.padEnd(6,'0')+'Z').replace(/(\.\d{3})0{3}Z$/,'$1Z');
+}
+function pgProjection(cols){return cols.map(c=>c.type.startsWith('timestamp')?quote(c.name)+'::text AS '+quote(c.name):quote(c.name)).join(',');}
+
 function convert(v,type,to){
  if(v===null)return null;
  if(type==='jsonb'||type==='json'){const parsed=to==='postgres'?parseJson(v):v;return JSON.stringify(parsed);}
  if(type==='ARRAY'){const parsed=to==='postgres'?parseJson(v):v;if(!Array.isArray(parsed)||parsed.some(x=>typeof x!=='string'))throw Error('Unsupported standby array');return to==='postgres'?parsed:JSON.stringify(parsed);}
  if(type==='boolean'){if(to==='postgres'){if(![0,1,false,true].includes(v))throw Error('Invalid standby boolean');return Boolean(v);}if(typeof v!=='boolean')throw Error('Invalid PostgreSQL boolean');return Number(v);}
- if(type==='timestamp with time zone'||type==='timestamp without time zone'){const d=v instanceof Date?v:new Date(v);if(!Number.isFinite(d.getTime()))throw Error('Invalid standby timestamp');return d.toISOString();}
+ if(type==='timestamp with time zone'||type==='timestamp without time zone'){return timestamp(v);}
  if(['smallint','integer','bigint','numeric','real','double precision'].includes(type)){
   if(typeof v!=='number'&&typeof v!=='string')throw Error('Invalid standby numeric');
+  if(type==='numeric'){decimal(v);return String(v);}
   if(!Number.isFinite(Number(v)))throw Error('Invalid standby numeric');
   // Reject integers outside the JS safe domain; never silently truncate IDs.
   if(['smallint','integer','bigint'].includes(type)&&!Number.isSafeInteger(Number(v)))throw Error('Unsafe standby integer');
@@ -47,7 +65,7 @@ export function standbyRowStatement({table,row,key,definitions,target}){
 export function assertStandbyParityRow(table,a,b,definitions){
  if(a===null||b===null){if(a!==b)throw Error('Standby row presence mismatch: '+table);return;}
  const cols=definitions[table];
- const canonical=(row,kind)=>Object.fromEntries(cols.map(c=>{if(!Object.hasOwn(row,c.name))throw Error('Standby column missing');let v=row[c.name];if(v!==null){if(['jsonb','json','ARRAY'].includes(c.type))v=kind==='d1'?parseJson(v):v;else if(c.type==='boolean')v=Boolean(v);else if(c.type.startsWith('timestamp'))v=new Date(v).toISOString();else if(['smallint','integer','bigint','numeric','real','double precision'].includes(c.type))v=Number(v);}return[c.name,v]}));
+ const canonical=(row,kind)=>Object.fromEntries(cols.map(c=>{if(!Object.hasOwn(row,c.name))throw Error('Standby column missing');let v=row[c.name];if(v!==null){if(['jsonb','json','ARRAY'].includes(c.type))v=kind==='d1'?parseJson(v):v;else if(c.type==='boolean')v=Boolean(v);else if(c.type.startsWith('timestamp'))v=timestamp(v);else if(c.type==='numeric')v=decimal(v);else if(['smallint','integer','bigint','real','double precision'].includes(c.type))v=Number(v);}return[c.name,v]}));
  if(stable(canonical(a,'d1'))!==stable(canonical(b,'postgres')))throw Error('Standby row parity mismatch: '+table);
 }
 async function verifyPg(query,epoch,source){
@@ -76,7 +94,7 @@ export async function syncD1StandbyBatch({db,postgresDatabase,authorityEpoch,lim
   const rows=[];
   for(const k of keys){const spec=dirtyTableSpec(k.tableName);const row=await db.prepare('SELECT * FROM '+quote(spec.source)+' WHERE '+quote(spec.key)+'=?').bind(k.rowKey).first();rows.push({...k,authorityEpoch,row:row??null});}
   for(const k of ordered(rows)){const st=standbyRowStatement({table:k.tableName,row:k.row,key:k.rowKey,definitions,target:'postgres'});await query(st.sql,st.values);}
-  for(const k of rows){const spec=dirtyTableSpec(k.tableName),r=(await query('SELECT * FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+'=$1',[k.rowKey])).rows[0]??null;assertStandbyParityRow(k.tableName,k.row,r,definitions);}
+  for(const k of rows){const spec=dirtyTableSpec(k.tableName),r=(await query('SELECT '+pgProjection(definitions[k.tableName])+' FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+'=$1',[k.rowKey])).rows[0]??null;assertStandbyParityRow(k.tableName,k.row,r,definitions);}
   await verifyD1(db,authorityEpoch,'d1');return rows;
  });
  let acknowledged=0;
@@ -94,7 +112,7 @@ export async function syncPostgresStandbyBatch({db,postgresDatabase,authorityEpo
   const definitions=await loadStandbyDefinitions(query);
   const keys=(await query('SELECT authority_epoch::integer AS "authorityEpoch",table_name AS "tableName",row_key AS "rowKey",change_token AS "changeToken" FROM trading_storage.standby_dirty_keys k WHERE authority_epoch=$1 ORDER BY '+orderSql('postgres')+' LIMIT $2',[authorityEpoch,limit])).rows;
   const rows=[];
-  for(const k of keys){const spec=dirtyTableSpec(k.tableName);const row=(await query('SELECT * FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+'=$1',[k.rowKey])).rows[0]??null;rows.push({...k,row});}
+  for(const k of keys){const spec=dirtyTableSpec(k.tableName);const row=(await query('SELECT '+pgProjection(definitions[k.tableName])+' FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+'=$1',[k.rowKey])).rows[0]??null;rows.push({...k,row});}
   if(!rows.length)return {selected:0,acknowledged:0};
   // CHECK violation rolls back the entire atomic batch on a mismatched
   // epoch. The guard is checked in the transaction, not just before it.
