@@ -36,7 +36,7 @@ export async function runD1StandbyBootstrapStep({db,postgresDatabase,authorityEp
   return {phase:'seed',table:DIRTY_TABLES[index],selected:page.selected,advanced,promotionReady:false};
  }
  if(!['drain','candidate'].includes(state.phase))throw Error('Invalid standby bootstrap phase');
- const batch=await syncD1StandbyBatch({db,postgresDatabase,authorityEpoch});
+ const batch=await syncD1StandbyBatch({db,postgresDatabase,authorityEpoch,limit:50});
  // An empty queue is a candidate baseline, not a guarantee of parity.
  if(state.phase==='drain'&&batch.selected===0)await save({index,sourceAfter:'',targetAfter:'',phase:'candidate'});
  return {phase:state.phase,...batch,promotionReady:false};
