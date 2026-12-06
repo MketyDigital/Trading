@@ -143,6 +143,16 @@ export async function createTradingReplicationRuntime(env = {}, {
   maxPages = 5,
 } = {}) {
   const authority = resolveTradingStorageAuthority(env);
+  if (env.TRADING_PASSIVE_REPLICATION_PAUSED === 'true') {
+    if (authority.kind !== 'd1') throw Error('Passive rebaseline pause requires D1 authority');
+    return {
+      async run() {
+        await verifyTradingStorageAuthority(authority);
+        return { authority:'d1',direction:'d1_to_postgres',ok:true,skipped:true,reason:'PASSIVE_REBASELINE_PAUSED' };
+      },
+      async close() {},
+    };
+  }
   if (!env.DB || typeof env.DB.prepare !== 'function') throw new Error('D1 binding DB is required for passive replication');
   if (!env.TRADING_PG || typeof env.TRADING_PG.connectionString !== 'string' || !env.TRADING_PG.connectionString.trim()) {
     throw new Error('TRADING_PG Hyperdrive binding is required for passive replication');
