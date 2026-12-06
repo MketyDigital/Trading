@@ -5,7 +5,7 @@ import { Buffer } from 'node:buffer';
 // Caller must supply durable manifest storage and a private bucket. No source
 // deletion is exposed here. A failure is retried by a later bounded invocation.
 export async function archiveAcknowledgedBatch({rows,epoch,checkpoint,bucket,manifests}){
- if(!bucket?.put||!bucket?.get||!manifests?.find||!manifests?.recordVerified)throw Error('Archive dependencies missing');
+ if(!bucket?.put||!bucket?.get||!manifests?.find||!manifests?.recordVerified||!manifests?.reserve)throw Error('Archive dependencies missing');
  const archive=encodeJournalArchive(rows,{epoch,checkpoint});
  const identity={key:archive.key,...archive.manifest};
  const existing=await manifests.find(identity.key);
@@ -14,6 +14,7 @@ export async function archiveAcknowledgedBatch({rows,epoch,checkpoint,bucket,man
   if(existing.verified!==true)throw Error('Archive verification incomplete');
   return {status:'already_verified',...identity,puts:0,gets:0};
  }
+ if(!await manifests.reserve())throw Error('Daily archive request budget exhausted');
  // Conditional creation prevents duplicate object writes on interrupted runs.
  // An existing object is never overwritten, even if its bytes are corrupt.
  await bucket.put(archive.key,archive.bytes,{onlyIf:{etagDoesNotMatch:'*'},httpMetadata:{contentType:'application/gzip'}});
