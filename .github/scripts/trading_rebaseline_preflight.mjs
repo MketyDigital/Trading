@@ -1,4 +1,4 @@
-import {REBASELINE_TABLES,buildRebaselinePreflight} from '../cloudflare-v2/src/persistence/trading_rebaseline_scope.js';
+import {REBASELINE_TABLES,buildRebaselinePreflight} from '../../cloudflare-v2/src/persistence/trading_rebaseline_scope.js';
 const account=process.env.CLOUDFLARE_ACCOUNT_ID,token=process.env.CLOUDFLARE_API_TOKEN;
 const id='4f00d59a-3d90-4146-832d-36230d5648bb';
 if(!/^[a-f0-9]{32}$/i.test(account||'')||!token)throw Error('Trading D1 credentials unavailable');
