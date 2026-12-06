@@ -1,6 +1,8 @@
 import { assertAuthorityEpoch } from './trading_storage_authority.js';
 import { decodeReplicationPayloadJson, assertUnencodedReplicationPayload } from './replication_payload_codec.js';
 
+import {readJournalReceipt,receiptMatches,assertNotJournalReceipt} from './journal_receipt.js';
+
 const REQUIRED = ['authorityEpoch', 'direction', 'idempotencyKey', 'entityType', 'entityId', 'operation', 'payload'];
 
 export class D1ReplicationJournal {
@@ -28,6 +30,7 @@ export class D1ReplicationJournal {
       ORDER BY sequence ASC LIMIT ?
     `).bind(direction, epoch, Math.max(0, Math.trunc(Number(sequence) || 0)), size).all();
     return (result?.results || []).map(row => {
+      if(readJournalReceipt(row.payloadJson)!==null)throw Error('REPLICATION_RECEIPT_RESTORE_REQUIRED');
       const payloadJson=decodeReplicationPayloadJson(row.payloadJson);
       return { ...row, payloadJson, payload: JSON.parse(payloadJson) };
     });
@@ -45,6 +48,7 @@ export function prepareD1ReplicationAppendStatements(db, input, { now = () => ne
     const payloadJson = JSON.stringify(input.payload);
     if (payloadJson === undefined) throw new Error('Replication journal payload must be JSON serializable');
     assertUnencodedReplicationPayload(payloadJson);
+    assertNotJournalReceipt(payloadJson);
     const event = {
       authorityEpoch: epoch,
       direction,
@@ -98,9 +102,10 @@ async function readD1ReplicationEvent(db, event, inserted) {
       FROM trading_replication_journal WHERE direction = ? AND authority_epoch = ? AND idempotency_key = ?
     `).bind(event.direction, event.authorityEpoch, event.idempotencyKey).first();
     if (!row) throw new Error('Replication journal append did not persist');
-    const payloadJson = decodeReplicationPayloadJson(row.payloadJson);
+    const receipt=readJournalReceipt(row.payloadJson);
+    const payloadJson = receipt===null?decodeReplicationPayloadJson(row.payloadJson):event.payload;
     const payload = JSON.parse(payloadJson);
-    if (row.entityType !== event.entityType || row.entityId !== event.entityId || row.operation !== event.operation || payloadJson !== event.payload) {
+    if (row.entityType !== event.entityType || row.entityId !== event.entityId || row.operation !== event.operation || (receipt===null?payloadJson !== event.payload:!receiptMatches(row.payloadJson,event.payload))) {
       throw new Error('Replication idempotency key reused with a different mutation');
     }
     return { ...row, payloadJson, payload, inserted };
