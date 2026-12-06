@@ -616,3 +616,21 @@ test('owner retirement protects exact tickets, preserves broker evidence, pendin
  assert.equal(Number((await store.loadGroup(group.workspaceId,group.id)).legs[3].stopLoss),158);
  setup.sqlite.close();
 });
+
+test('identical confirmed broker observations update only the local cursor and preserve meaningful changes',async()=>{
+ const s=testStore();try{const store=createTradingTradeStatePersistence({authority:s.authority});await store.saveGroup(group);
+ const at=1770000000000;
+ const first={observedAt:at,status:'ACTIVITY_CONFIRMED',sourceVersion:'MANUAL',snapshotFingerprint:'snapshot',dealIds:['deal-a'],stopLoss:1.105};
+ const observe=x=>store.recordBrokerObservation(group.workspaceId,group.id,group.legs[0].legId,x);
+ const count=()=>s.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n;
+ assert.equal((await observe(first)).outcome,'APPLIED');assert.equal(count(),2);
+ assert.equal((await observe({...first,observedAt:at+60000})).outcome,'APPLIED');assert.equal(count(),2);
+ assert.equal(s.sqlite.prepare('SELECT last_broker_observed_at FROM position_legs').get().last_broker_observed_at,new Date(at+60000).toISOString());
+ assert.equal((await observe({...first,observedAt:at+30000})).outcome,'STALE');assert.equal(count(),2);
+ await observe({...first,observedAt:at+120000,dealIds:['deal-a','deal-b']});assert.equal(count(),3);
+ await observe({...first,observedAt:at+180000,dealIds:['deal-a','deal-b'],stopLoss:null});assert.equal(count(),4);
+ assert.equal(s.sqlite.prepare('SELECT stop_loss FROM position_legs').get().stop_loss,null);
+ s.sqlite.prepare('UPDATE trading_storage_control SET writes_fenced=1 WHERE singleton_id=1').run();
+ await assert.rejects(()=>observe({...first,observedAt:at+240000}),/write-fenced/);assert.equal(count(),4);
+ }finally{s.sqlite.close()}
+});

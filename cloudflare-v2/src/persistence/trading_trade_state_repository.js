@@ -585,27 +585,35 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
               AND authority_epoch = ? AND writes_fenced = 0
           )
       `).bind(...columns.map((column) => encodedPatch[column]), String(workspaceId), String(groupId), String(legId), observedIso, authority.authorityEpoch);
-      const statements = [update];
+      // Keep the local freshness cursor for scheduling, but only journal a
+      // material change. Evaluate the old leg inside the same D1 transaction
+      // before updating it, never via a stale caller-side snapshot.
+      const statements = [];
       if (replicateObservation) {
+        const materialColumns = columns.filter(column => column !== 'last_broker_observed_at');
+        const difference = materialColumns.map(column => `l.${column} IS NOT ?`).join(' OR ');
         const journal = prepareD1ReplicationAppendStatements(authority.binding, event, {
           now: () => observedIso,
           guardSql: `EXISTS (
             SELECT 1 FROM position_legs l JOIN position_groups g ON g.id = l.position_group_id
             WHERE g.workspace_id = ? AND g.runtime_group_id = ? AND l.runtime_leg_id = ?
-              AND l.last_broker_observed_at = ? AND l.last_broker_status = ?
-          )`,
-          guardValues: [String(workspaceId), String(groupId), String(legId), observedIso, status],
+              AND (l.last_broker_observed_at IS NULL OR l.last_broker_observed_at < ?)
+              AND NOT (l.status='CLOSED' AND COALESCE(l.last_broker_status,'')='CLOSURE_RECONCILED')
+              AND substr(COALESCE(l.failure_code,''),1,14)<>'OWNER_RETIRED:'
+              AND (l.last_broker_observed_at IS NULL OR ${difference})
+          ) AND EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=? AND writes_fenced=0)`,
+          guardValues: [String(workspaceId), String(groupId), String(legId), observedIso,
+            ...materialColumns.map(column => encodedPatch[column]), authority.authorityEpoch],
         });
         statements.push(...journal.statements);
       }
+      statements.push(update);
       const results = await authority.binding.batch(statements);
-      if (Number(results?.[0]?.meta?.changes || 0) !== 1) {
-        // The guarded UPDATE is the normal D1 authority check. Re-read the
-        // control row only on a stale/no-op result to preserve fenced-write errors.
+      if (Number(results?.[statements.length-1]?.meta?.changes || 0) !== 1) {
         await verifyTradingStorageAuthority(authority, { postgresDatabase });
         return { outcome: 'STALE' };
       }
-      if (replicateObservation && Number(results?.[2]?.meta?.changes || 0) !== 1) throw new Error('Broker observation replication journal append failed');
+      if (replicateObservation && Number(results?.[0]?.meta?.changes || 0) !== Number(results?.[1]?.meta?.changes || 0)) throw new Error('Broker observation replication journal append failed');
       return { outcome: 'APPLIED' };
     }
 
@@ -634,18 +642,29 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
       const legParam = values.length + 3;
       const observedParam = values.length + 4;
       values.push(String(workspaceId), String(groupId), String(legId), observedIso);
+      const materialDifference = assignments.slice(1).map(assignment => {
+        const [column, value] = assignment.split(' = ');
+        return `previous.${column} IS DISTINCT FROM ${value}`;
+      }).join(' OR ');
       const updated = await query(`
+        WITH previous AS MATERIALIZED (
+          SELECT l.* FROM trading_storage.position_legs l
+          JOIN trading_storage.position_groups g ON l.position_group_id=g.id
+          WHERE g.workspace_id=$${workspaceParam} AND g.runtime_group_id=$${groupParam}
+            AND l.runtime_leg_id=$${legParam}
+          FOR UPDATE OF l
+        )
         UPDATE trading_storage.position_legs l SET ${assignments.join(', ')}
-        FROM trading_storage.position_groups g
-        WHERE l.position_group_id = g.id AND g.workspace_id = $${workspaceParam}
+        FROM trading_storage.position_groups g, previous
+        WHERE l.id=previous.id AND l.position_group_id = g.id AND g.workspace_id = $${workspaceParam}
           AND g.runtime_group_id = $${groupParam} AND l.runtime_leg_id = $${legParam}
           AND (l.last_broker_observed_at IS NULL OR l.last_broker_observed_at < $${observedParam})
           AND NOT (l.status='CLOSED' AND COALESCE(l.last_broker_status,'')='CLOSURE_RECONCILED')
           AND substr(COALESCE(l.failure_code,''),1,14)<>'OWNER_RETIRED:'
-        RETURNING l.id
+        RETURNING l.id, (previous.last_broker_observed_at IS NULL OR ${materialDifference}) AS replication_required
       `, values);
       if (!updated.rows?.[0]?.id) return { outcome: 'STALE' };
-      if (replicateObservation) await appendPostgresReplicationEventInTransaction(query, event, { now: () => new Date(observedIso) });
+      if (replicateObservation && updated.rows[0].replication_required !== false) await appendPostgresReplicationEventInTransaction(query, event, { now: () => new Date(observedIso) });
       return { outcome: 'APPLIED' };
     });
   }
