@@ -92,10 +92,19 @@ export async function syncPostgresStandbyBatch({db,postgresDatabase,authorityEpo
   const keys=(await query('SELECT authority_epoch::integer AS "authorityEpoch",table_name AS "tableName",row_key AS "rowKey",change_token AS "changeToken" FROM trading_storage.standby_dirty_keys WHERE authority_epoch=$1 ORDER BY table_name,row_key LIMIT $2',[authorityEpoch,limit])).rows;
   const rows=[];
   for(const k of keys){const spec=dirtyTableSpec(k.tableName);const row=(await query('SELECT * FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+'=$1',[k.rowKey])).rows[0]??null;rows.push({...k,row});}
-  // Explicit D1 transactional gate: abort batch on authority mismatch using
-  // a CHECK violation, rather than quietly treating zero updates as applied.
-  // A dedicated guard is required before production activation.
-  if(rows.length)throw Error('Reverse transfer requires atomic D1 authority guard installation');
-  return {selected:0,acknowledged:0};
+  if(!rows.length)return {selected:0,acknowledged:0};
+  // CHECK violation rolls back the entire atomic batch on a mismatched
+  // epoch. The guard is checked in the transaction, not just before it.
+  const guard=db.prepare("INSERT INTO trading_standby_apply_guard(id) SELECT CASE WHEN EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='postgres' AND authority_epoch=? AND writes_fenced=1) THEN 1 ELSE 0 END ON CONFLICT(id) DO NOTHING").bind(authorityEpoch);
+  const statements=[guard];
+  for(const k of ordered(rows)){const st=standbyRowStatement({table:k.tableName,row:k.row,key:k.rowKey,definitions,target:'d1'});statements.push(db.prepare(st.sql).bind(...st.values));}
+  const readbackOffset=statements.length;
+  for(const k of rows){const spec=dirtyTableSpec(k.tableName);statements.push(db.prepare('SELECT * FROM '+quote(spec.source)+' WHERE '+quote(spec.key)+'=?').bind(k.rowKey));}
+  const results=await db.batch(statements);
+  if(!Array.isArray(results)||results.length!==statements.length||results.some(r=>r.success===false))throw Error('D1 standby batch failed');
+  for(let i=0;i<rows.length;i++){const r=results[readbackOffset+i];if(!Array.isArray(r.results)||r.results.length>1)throw Error('D1 standby readback failed');assertStandbyParityRow(rows[i].tableName,r.results[0]??null,rows[i].row,definitions);}
+  let acknowledged=0;
+  for(const k of rows)if(await acknowledgePostgresDirty(query,k))acknowledged++;
+  return {selected:rows.length,acknowledged};
  });
 }
