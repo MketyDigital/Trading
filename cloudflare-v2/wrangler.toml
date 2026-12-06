@@ -12,6 +12,8 @@ LIVE_BROKER_EXECUTION_ENABLED = "false"
 TRADING_STORAGE_RUNTIME_ENABLED = "true"
 TRADING_STORAGE_AUTHORITY = "d1"
 TRADING_STORAGE_AUTHORITY_EPOCH = "1"
+# Capability only; the persisted retirement marker controls activation.
+TRADING_D1_HISTORY_RETIREMENT_CAPABLE = "true"
 PENDING_ORDER_LIFECYCLE_SYNC_ENABLED = "true"
 # Staged resource release: existing cadence and persisted execution controls unchanged.
 PENDING_ORDER_NOOP_FILTER_ENABLED = "true"
