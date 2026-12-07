@@ -48,5 +48,7 @@ export async function verifyD1StandbyCandidatePage({db,postgresDatabase,authorit
  const pending=await db.prepare('SELECT 1 AS pending FROM trading_standby_dirty_keys WHERE authority_epoch=? LIMIT 1').bind(authorityEpoch).first();
  if(pending)throw Error('Standby pending changes must drain before candidate parity');
  const page=await verifyD1StandbyParityPage({db,postgresDatabase,authorityEpoch,table,after,limit});
+ const pendingAfter=await db.prepare('SELECT 1 AS pending FROM trading_standby_dirty_keys WHERE authority_epoch=? LIMIT 1').bind(authorityEpoch).first();
+ if(pendingAfter)throw Error('Standby changed during candidate parity page');
  return {...page,promotionReady:false};
 }
