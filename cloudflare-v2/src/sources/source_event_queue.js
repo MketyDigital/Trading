@@ -81,6 +81,17 @@ export function createSourceEventQueue({
       return { queued: true };
     },
 
+    // Only trusted, already authenticated Worker ingress may enqueue this
+    // envelope. Preserve raw V1 semantics (including edit/reply lineage).
+    // Never store bearer tokens, source secrets or signature headers.
+    async enqueueAuthenticatedRawEvent(source, rawBody) {
+      if (!queue?.send || !source?.id || typeof rawBody!=='string') throw new TypeError('authenticated source event is required');
+      const payload={version:'mkety.source-event.raw.v1',sourceId:String(source.id),rawBody};
+      if(new TextEncoder().encode(JSON.stringify(payload)).byteLength>120*1024)throw Error('SOURCE_QUEUE_BODY_TOO_LARGE');
+      await queue.send(payload);
+      return {queued:true};
+    },
+
     async consumeSourceEvent(message, { nowMs = Date.now() } = {}) {
       if (!sourceStore?.getActiveSource) throw new TypeError('sourceStore is required');
       if (typeof dispatch !== 'function') throw new TypeError('dispatch is required');
@@ -94,9 +105,15 @@ export function createSourceEventQueue({
         throw new Error('unknown or inactive source');
       }
 
-      const event = sanitizeNativeEvent(envelope.event);
-      const body = buildV1Body(source, event, Number(nowMs));
-      const rawBody = JSON.stringify(body);
+      let rawBody;
+      if(envelope.version==='mkety.source-event.raw.v1'){
+        if(typeof envelope.rawBody!=='string'||new TextEncoder().encode(envelope.rawBody).byteLength>120*1024)throw Error('invalid buffered source event');
+        rawBody=envelope.rawBody;
+      }else{
+        const event = sanitizeNativeEvent(envelope.event);
+        const body = buildV1Body(source, event, Number(nowMs));
+        rawBody = JSON.stringify(body);
+      }
       const timestamp = String(Number(nowMs));
       const signature = await signSourcePayload(rawBody, timestamp, source.secret);
 
