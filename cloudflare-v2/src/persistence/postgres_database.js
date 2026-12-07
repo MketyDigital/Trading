@@ -1,10 +1,12 @@
 /** Thin Hyperdrive/node-postgres session. Create one instance per Worker request;
  * Hyperdrive owns the shared network pool. SQL/repositories stay domain-owned. */
 export class PostgresTradingDatabase {
-  constructor(client) {
+  constructor(client, { compactAuthorityEpoch = null } = {}) {
     if (!client || typeof client.connect !== 'function' || typeof client.query !== 'function' || typeof client.end !== 'function') {
       throw new Error('PostgreSQL client must implement connect, query, and end');
     }
+    if (compactAuthorityEpoch !== null && (!Number.isSafeInteger(compactAuthorityEpoch) || compactAuthorityEpoch < 2)) throw Error('Invalid compact authority epoch');
+    this.compactAuthorityEpoch = compactAuthorityEpoch;
     this.client = client;
     this.connected = false;
     this.closed = false;
@@ -50,7 +52,9 @@ export class PostgresTradingDatabase {
       await this.connect();
       await this.client.query('BEGIN');
       try {
-        const result = await work((text, values = []) => this.client.query(text, values));
+        const query = (text, values = []) => this.client.query(text, values);
+        if (this.compactAuthorityEpoch !== null) Object.defineProperty(query, 'compactAuthorityEpoch', {value:this.compactAuthorityEpoch});
+        const result = await work(query);
         await this.client.query('COMMIT');
         return result;
       } catch (error) {
@@ -67,11 +71,11 @@ export class PostgresTradingDatabase {
   }
 }
 
-export async function createPostgresTradingDatabase(hyperdrive, { ClientClass, lazy = false } = {}) {
+export async function createPostgresTradingDatabase(hyperdrive, { ClientClass, lazy = false, compactAuthorityEpoch = null } = {}) {
   const connectionString = String(hyperdrive?.connectionString || '').trim();
   if (!connectionString) throw new Error('Dedicated TRADING_PG Hyperdrive connectionString is required');
   const Client = ClientClass || (await import('pg')).Client;
-  const db = new PostgresTradingDatabase(new Client({ connectionString }));
+  const db = new PostgresTradingDatabase(new Client({ connectionString }), {compactAuthorityEpoch});
   if (!lazy) await db.connect();
   return db;
 }
