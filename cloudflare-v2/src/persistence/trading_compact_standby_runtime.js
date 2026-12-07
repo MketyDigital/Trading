@@ -1,5 +1,6 @@
 import {DIRTY_TABLES,dirtyTableSpec} from './trading_dirty_keys.js';
 import {installD1StandbyCapture,runD1StandbyBootstrapStep} from './trading_standby_bootstrap.js';
+import {syncPostgresStandbyBatch} from './trading_standby_transfer.js';
 import {createPostgresTradingDatabase} from './postgres_database.js';
 
 export async function verifyPreparedStandbyTarget(postgresDatabase,epoch){
@@ -69,5 +70,32 @@ export function createCompactStandbyRuntime(env,{authority,postgresDatabase:prov
   }
  },
  async close(){if(!provided&&pg)await pg.close();}
+ };
+}
+
+/** Reverse direction is available only after a separately verified authority
+ * handoff. Never resume the retired payload journal in compact mode. */
+export async function runCompactReverseCycle({db,postgresDatabase,authorityEpoch,maxSteps=12,maxDurationMs=18000,now=Date.now}){
+ if(!Number.isSafeInteger(authorityEpoch)||authorityEpoch<2||!Number.isSafeInteger(maxSteps)||maxSteps<1||maxSteps>30||!Number.isSafeInteger(maxDurationMs)||maxDurationMs<1000||maxDurationMs>25000)throw Error('Invalid reverse synchronization budget');
+ const capture=await readCapture(db);
+ if(!completeCapture(capture))throw Error('Reverse D1 capture incomplete');
+ const began=now();let steps=0,selected=0,acknowledged=0;
+ while(steps<maxSteps&&now()-began<maxDurationMs){
+  const page=await syncPostgresStandbyBatch({db,postgresDatabase,authorityEpoch,limit:25});
+  steps++;selected+=page.selected;acknowledged+=page.acknowledged;
+  if(!page.selected||!page.acknowledged)break;
+ }
+ const result=await postgresDatabase.query('SELECT count(*)::integer n FROM trading_storage.standby_dirty_keys WHERE authority_epoch=$1',[authorityEpoch]);
+ return {ok:true,authority:'postgres',direction:'postgres_to_d1',mode:'compact',steps,selected,acknowledged,pending:Number(result.rows[0].n),promotionReady:false};
+}
+export function createCompactReverseRuntime(env,{authority,postgresDatabase:provided,ClientClass}={}){
+ if(authority?.kind!=='postgres'||env.TRADING_COMPACT_STANDBY_ENABLED!=='true')throw Error('Reverse compact standby requires explicit PostgreSQL authority');
+ let pg=provided;
+ return {
+  async run(){
+   try{pg??=await createPostgresTradingDatabase(env.TRADING_PG,{ClientClass,lazy:true});return await runCompactReverseCycle({db:env.DB,postgresDatabase:pg,authorityEpoch:authority.authorityEpoch});}
+   catch(e){const code=String(e?.code||'');return {ok:false,authority:'postgres',mode:'compact',reason:'COMPACT_REVERSE_SYNC_BLOCKED',code:/^[0-9A-Z]{5}$/.test(code)?code:'SAFETY_GATE',promotionReady:false};}
+  },
+  async close(){if(!provided&&pg)await pg.close();}
  };
 }

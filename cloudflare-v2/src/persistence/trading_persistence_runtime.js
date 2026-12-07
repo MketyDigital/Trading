@@ -39,7 +39,7 @@ export async function createTradingPersistenceRuntime(env = {}, { postgresDataba
   let postgresDatabase = suppliedDatabase || null;
   let ownsPostgresDatabase = false;
   if (authority.kind === 'postgres' && !postgresDatabase) {
-    postgresDatabase = await createPostgresTradingDatabase(authority.binding, { ClientClass });
+    postgresDatabase = await createPostgresTradingDatabase(authority.binding, { ClientClass, compactAuthorityEpoch: env.TRADING_COMPACT_STANDBY_ENABLED==='true'?authority.authorityEpoch:null });
     ownsPostgresDatabase = true;
   }
   const shared = { authority, postgresDatabase };
@@ -62,7 +62,7 @@ export async function createTradingPersistenceRuntime(env = {}, { postgresDataba
     ingest: createTradingIngestStores({ ...shared, masterKey }),
     ingressCollectors: createTradingIngressCollectorRepository(shared),
     legacyWorkspaces: createTradingLegacyWorkspaceRepository({ ...shared, masterKey }),
-    operationJournal: createTradingOperationJournalRepository({ ...shared, persistDiagnostics: !(authority.kind==='d1' && env.TRADING_PERSIST_OPERATION_LOGS==='false') }),
+    operationJournal: createTradingOperationJournalRepository({ ...shared, persistDiagnostics: env.TRADING_PERSIST_OPERATION_LOGS!=='false' }),
     recoveryCursors: createTradingRecoveryCursorRepository(shared),
     routes,
     runtimeControls: createTradingRuntimeControlStore(shared),

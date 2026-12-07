@@ -1,4 +1,4 @@
-import {createCompactStandbyRuntime} from './trading_compact_standby_runtime.js';
+import {createCompactStandbyRuntime,createCompactReverseRuntime} from './trading_compact_standby_runtime.js';
 import {readHistoryRetirement,retiredHistoryExistsSql} from './d1_history_retirement.js';
 import { D1ReplicationJournal } from './d1_replication_journal.js';
 import { PostgresReplicationJournal } from './postgres_replication_journal.js';
@@ -148,6 +148,7 @@ export async function createTradingReplicationRuntime(env = {}, {
 } = {}) {
   const authority = resolveTradingStorageAuthority(env);
   if (!env.DB || typeof env.DB.prepare !== 'function') throw new Error('D1 binding DB is required for passive replication');
+  if(authority.kind==='postgres'&&env.TRADING_COMPACT_STANDBY_ENABLED==='true')return createCompactReverseRuntime(env,{authority,postgresDatabase:suppliedPostgresDatabase,ClientClass});
   const retirement=await readHistoryRetirement(env.DB,authority.authorityEpoch);
   if(retirement){
     if(authority.kind==='d1'&&env.TRADING_COMPACT_STANDBY_ENABLED==='true')return createCompactStandbyRuntime(env,{authority,postgresDatabase:suppliedPostgresDatabase,ClientClass});

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
-import {runCompactStandbyCycle,createCompactStandbyRuntime} from '../src/persistence/trading_compact_standby_runtime.js';
+import {runCompactReverseCycle,runCompactStandbyCycle,createCompactStandbyRuntime} from '../src/persistence/trading_compact_standby_runtime.js';
 import {installD1StandbyCapture,runD1StandbyBootstrapStep,verifyD1StandbyCandidatePage} from '../src/persistence/trading_standby_bootstrap.js';
 import {syncD1StandbyBatch,syncPostgresStandbyBatch,seedD1StandbyTable,verifyD1StandbyParityPage} from '../src/persistence/trading_standby_transfer.js';
 import { randomUUID,randomBytes } from 'node:crypto';
@@ -158,6 +158,14 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
       assert.throws(()=>createCompactStandbyRuntime({TRADING_COMPACT_STANDBY_ENABLED:'false'},{authority:{kind:'d1',authorityEpoch:4}}),/explicit enablement/);
       const blocked=createCompactStandbyRuntime({DB:adapter,TRADING_COMPACT_STANDBY_ENABLED:'true'},{authority:{kind:'d1',authorityEpoch:3},postgresDatabase:db});
       assert.equal((await blocked.run()).ok,false);
+      // Simulate a later authority epoch only in disposable databases.
+      await db.query("UPDATE trading_storage.authority_control SET active_authority='postgres',authority_epoch=5,writes_fenced=false WHERE singleton_id=1");
+      sqlite.exec("UPDATE trading_storage_control SET active_authority='postgres',authority_epoch=5,writes_fenced=1");
+      await db.query("UPDATE trading_storage.trading_workspace_access SET display_name='compact reverse cycle' WHERE id=$1",[workspaceId]);
+      const reverse=await runCompactReverseCycle({db:adapter,postgresDatabase:db,authorityEpoch:5,maxSteps:2});
+      assert.equal(reverse.acknowledged,1);assert.equal(reverse.pending,0);assert.equal(reverse.promotionReady,false);
+      assert.equal(sqlite.prepare('SELECT display_name FROM trading_workspace_access WHERE id=?').get(workspaceId).display_name,'compact reverse cycle');
+
 
 
 

@@ -38,6 +38,14 @@ export async function appendPostgresReplicationEventInTransaction(query, input, 
     const authorityEpoch = assertAuthorityEpoch(input.authorityEpoch);
     const direction = String(input.direction);
     if (!DIRECTIONS.has(direction)) throw new Error('Unsupported replication direction');
+    // The compact-mode transaction already captures authoritative row changes
+    // atomically via the installed triggers. No historical payload is stored.
+    // Legacy callers remain unchanged; a mismatched epoch fails closed.
+    if(query.compactAuthorityEpoch!==undefined){
+      if(direction!=='postgres_to_d1'||authorityEpoch!==query.compactAuthorityEpoch)throw Error('Compact replication epoch mismatch');
+      if(!['upsert','delete'].includes(String(input.operation)))throw Error('Unsupported replication operation');
+      return {compact:true,authorityEpoch,direction,inserted:false};
+    }
     const values = {
       direction,
       authorityEpoch,
