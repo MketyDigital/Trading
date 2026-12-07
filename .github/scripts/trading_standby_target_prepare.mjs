@@ -3,6 +3,7 @@ if(!rawUrl||!token||!dbUrl||!/^[a-f0-9]{40}$/.test(sha||'')||!/^\d+$/.test(runId
 const url=new URL(rawUrl.trim());
 if(url.protocol!=='https:'||url.username||url.password||url.hash||url.search)throw Error('Invalid management URL');
 const root=url.toString().replace(/\/$/,'').replace(/\/api\/v1$/,'')+'/api/v1';
+const reverse=process.env.TRADING_PREPARE_REVERSE==='true';
 const name='trading-standby-target-'+runId;
 const database='hgxwkiyxgbmb2i3pl57kmxc8',project='0zqhpkprlhtvlacmsgmfyyhs',server='ynkdc4tx6bi7cyxf0kuy8kte',environment='rtebcetyfvzlaiqitzcp0gl8';
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
@@ -24,7 +25,7 @@ try{
  if(!/^[a-z0-9-]{8,64}$/i.test(created?.uuid||''))throw Error('Temporary app identity unavailable');
  app=created.uuid;
  await api('/applications/'+app+'/storages','POST',{type:'file',is_host_file:true,fs_path:'/data/coolify/ssl/coolify-ca.crt',mount_path:'/etc/ssl/certs/coolify-ca.crt'});
- for(const [key,value] of [['TRADING_PG_STAGING_DATABASE_URL',dbUrl],['TRADING_STANDBY_CONFIRM','PREPARE_TRADING_PASSIVE_STANDBY']])await api('/applications/'+app+'/envs','POST',{key,value,is_preview:false,is_literal:true,is_multiline:false,is_shown_once:key==='TRADING_PG_STAGING_DATABASE_URL'});
+ for(const [key,value] of [['TRADING_PG_STAGING_DATABASE_URL',dbUrl],['TRADING_STANDBY_CONFIRM',reverse?'PREPARE_TRADING_REVERSE_QUEUE':'PREPARE_TRADING_PASSIVE_STANDBY']])await api('/applications/'+app+'/envs','POST',{key,value,is_preview:false,is_literal:true,is_multiline:false,is_shown_once:key==='TRADING_PG_STAGING_DATABASE_URL'});
  stage='deployment';const dep=(await api('/deploy?uuid='+app+'&force=true','POST'))?.deployments?.[0]?.deployment_uuid;
  if(!/^[a-z0-9-]{8,64}$/i.test(dep||''))throw Error('Deployment identity unavailable');
  let finished=false;
@@ -36,7 +37,7 @@ try{
   const failure=lines.find(x=>x.startsWith('TRADING_STANDBY_TARGET_FAILED='));
   if(failure){const p=JSON.parse(failure.slice('TRADING_STANDBY_TARGET_FAILED='.length));report.installStage=/^[a-z_]{1,40}$/.test(p.stage)?p.stage:'unknown';report.installCode=/^[A-Z0-9_]{1,40}$/.test(p.code)?p.code:'unknown';throw Error('Scoped target setup failed');}
   const success=lines.find(x=>x.startsWith('TRADING_STANDBY_TARGET_OK='));
-  if(success){const p=JSON.parse(success.slice('TRADING_STANDBY_TARGET_OK='.length));if(p.ok!==true||p.replicaTables!==28||p.captureInstalled!==true||p.promotionReady!==false||!Number.isSafeInteger(p.operationLogsDeleted)||p.operationLogsDeleted<0)throw Error('Unexpected target setup proof');report={...report,...p,ok:true};break;}
+  if(success){const p=JSON.parse(success.slice('TRADING_STANDBY_TARGET_OK='.length));if(p.ok!==true||p.replicaTables!==28||p.captureInstalled!==true||p.promotionReady!==false||(reverse&&p.reverseQueuePrepared!==true)||!Number.isSafeInteger(p.operationLogsDeleted)||p.operationLogsDeleted<0)throw Error('Unexpected target setup proof');report={...report,...p,ok:true};break;}
   await pause(5000);
  }
  if(!report.ok)throw Error('Target setup proof unavailable');
