@@ -1,6 +1,7 @@
 import { createTradingConnectionsEntrypoint } from './v1_connections_entry.js';
 import { resolveTradingAccessRuntimeControl } from './persistence/supabase_runtime_control_store.js';
 import { tradingAccessDisabledResponse } from './security/trading_runtime_access.js';
+import { switchAdmissionPaused,allowsPausedTradingRequest,pausedTradingResponse,deferPausedTradingQueue } from './persistence/trading_switch_admission.js';
 import { createTradingPersistenceRuntime } from './persistence/trading_persistence_runtime.js';
 
 export { MTProtoListenerNode, TradeStateNode, MtprotoContainerRuntime } from './v1_connections_entry.js';
@@ -36,6 +37,7 @@ export function createRuntimeControlledTradingEntrypoint({
   return {
     async fetch(request, env, ctx) {
       const url = new URL(request.url);
+      if(switchAdmissionPaused(env)&&!allowsPausedTradingRequest(request))return pausedTradingResponse();
       if (!activeBase) return tradingRuntimeUnavailableResponse();
       if (!requiresTradingRuntimeGate(url.pathname)) {
         if (!usePersistenceRuntime(env)) return tradingRuntimeUnavailableResponse();
@@ -60,6 +62,7 @@ export function createRuntimeControlledTradingEntrypoint({
     },
 
     async queue(batch, env, ctx) {
+      if(switchAdmissionPaused(env))return deferPausedTradingQueue(batch);
       if (!activeBase || typeof activeBase.queue !== 'function') return undefined;
       // Queue work may continue canonicalization while the global switch is OFF;
       // broker execution itself independently re-checks the DB switch fail-closed.
