@@ -1,5 +1,6 @@
 import {RETIRED_HISTORY_CONSUMER} from './d1_history_retirement.js';
-import { resolveTradingStorageAuthority } from './trading_storage_authority.js';
+import {verifyCompactPostgresHandoff} from './trading_compact_authority_handoff.js';
+import { resolveTradingStorageAuthority, verifyTradingStorageAuthority } from './trading_storage_authority.js';
 import { createPostgresTradingDatabase } from './postgres_database.js';
 import { createTradingAccessCodeRepository } from './trading_access_code_repository.js';
 import { createTradingAccountRepository } from './trading_account_repository.js';
@@ -31,9 +32,14 @@ import { createTradingWorkspaceAccessRepository } from './trading_workspace_acce
  */
 export async function createTradingPersistenceRuntime(env = {}, { postgresDatabase: suppliedDatabase, ClientClass, masterKey = env.TRADING_MASTER_KEY } = {}) {
   const authority = resolveTradingStorageAuthority(env);
+  let compactHandoff=false;
   if(authority.kind==='postgres'&&env.DB?.prepare){
     const retired=await env.DB.prepare("SELECT 1 AS retired FROM trading_replication_checkpoints WHERE consumer=? AND direction='d1_to_postgres' LIMIT 1").bind(RETIRED_HISTORY_CONSUMER).first();
-    if(retired)throw Error('PostgreSQL standby requires a verified new baseline after D1 history retirement');
+    if(retired){
+      if(env.TRADING_COMPACT_STANDBY_ENABLED!=='true')throw Error('PostgreSQL standby requires a verified new baseline after D1 history retirement');
+      await verifyCompactPostgresHandoff(env.DB,authority.authorityEpoch);
+      compactHandoff=true;
+    }
   }
   if (!masterKey) throw new Error('TRADING_MASTER_KEY is required for encrypted trading data access');
   let postgresDatabase = suppliedDatabase || null;
@@ -41,6 +47,12 @@ export async function createTradingPersistenceRuntime(env = {}, { postgresDataba
   if (authority.kind === 'postgres' && !postgresDatabase) {
     postgresDatabase = await createPostgresTradingDatabase(authority.binding, { ClientClass, compactAuthorityEpoch: env.TRADING_COMPACT_STANDBY_ENABLED==='true'?authority.authorityEpoch:null });
     ownsPostgresDatabase = true;
+  }
+  if(compactHandoff){
+    try{
+      if(postgresDatabase?.compactAuthorityEpoch!==authority.authorityEpoch)throw Error('Compact PostgreSQL session epoch mismatch');
+      await verifyTradingStorageAuthority(authority,{postgresDatabase});
+    }catch(error){if(ownsPostgresDatabase)await postgresDatabase.close();throw error;}
   }
   const shared = { authority, postgresDatabase };
   const sourceConnections = createTradingSourceConnectionRepository({ ...shared, masterKey });
