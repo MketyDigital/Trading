@@ -76,7 +76,7 @@ export function createTradingIngestStores({ authority, postgresDatabase, masterK
       const existsGuard = `EXISTS (SELECT 1 FROM ${tableName} WHERE id = ?)`;
       const journal = prepareD1ReplicationAppendStatements(authority.binding, mutation, { now: () => now(), guardSql: `${existsGuard} AND EXISTS (SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=? AND writes_fenced=0)`, guardValues: [rowId, authority.authorityEpoch] });
       const results = await authority.binding.batch([insert, ...journal.statements]);
-      const inserted = Number(results?.[0]?.meta?.changes || 0) === 1;
+      const inserted = Number(results?.[0]?.meta?.changes || 0) > 0;
       if (inserted) return { ok: true, duplicate: false, [idField]: rowId };
     } else {
       const result = await postgresDatabase.transaction(async query => {
