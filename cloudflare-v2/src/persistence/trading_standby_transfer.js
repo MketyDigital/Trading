@@ -77,10 +77,12 @@ async function verifyD1(db,epoch,source){
  if(r?.active_authority!==source||Number(r.authority_epoch)!==epoch||Number(r.writes_fenced)!==(source==='postgres'?1:0))throw Error('D1 standby authority mismatch');
 }
 const d1Rows=async(db,sql,args=[])=>{const result=await db.prepare(sql).bind(...args).all();if(result.success===false||!Array.isArray(result.results))throw Error('D1 standby read failed');return result.results;};
-// Select existing parents before children, and missing children before parents,
-// across page boundaries as well as within each page. Never skip a blocked row.
-const orderSql=kind=>{const cases=tables.map((t,i)=>{const spec=dirtyTableSpec(t);const name=kind==='d1'?quote(spec.source):qualified(spec.target);const key=kind==='d1'?quote(spec.key):quote(spec.key)+'::text';return `WHEN '${t}' THEN CASE WHEN EXISTS(SELECT 1 FROM ${name} WHERE ${key}=k.row_key) THEN ${i} ELSE ${2*tables.length-i} END`;});return 'CASE k.table_name '+cases.join(' ')+' ELSE 999 END,k.row_key';};
-const ordered=rows=>[...rows].sort((a,b)=>a.row===null&&b.row!==null?1:a.row!==null&&b.row===null?-1:a.row===null?tables.indexOf(b.tableName)-tables.indexOf(a.tableName):tables.indexOf(a.tableName)-tables.indexOf(b.tableName));
+// Remove absent child identities before absent parents, THEN upsert existing
+// parents before children across pages. Old passive replicas may have different
+// PKs for the same natural trade identity. Removing proven source-absent keys
+// first avoids a unique-key conflict without deleting any live source record.
+const orderSql=kind=>{const cases=tables.map((t,i)=>{const spec=dirtyTableSpec(t);const name=kind==='d1'?quote(spec.source):qualified(spec.target);const key=kind==='d1'?quote(spec.key):quote(spec.key)+'::text';return `WHEN '${t}' THEN CASE WHEN EXISTS(SELECT 1 FROM ${name} WHERE ${key}=k.row_key) THEN ${tables.length+i} ELSE ${tables.length-1-i} END`;});return 'CASE k.table_name '+cases.join(' ')+' ELSE 999 END,k.row_key';};
+const ordered=rows=>[...rows].sort((a,b)=>a.row===null&&b.row!==null?-1:a.row!==null&&b.row===null?1:a.row===null?tables.indexOf(b.tableName)-tables.indexOf(a.tableName):tables.indexOf(a.tableName)-tables.indexOf(b.tableName));
 
 // Target PostgreSQL transaction serializes source reads and writes. Read
 // current source row AFTER acquiring target lock; never apply a stale page

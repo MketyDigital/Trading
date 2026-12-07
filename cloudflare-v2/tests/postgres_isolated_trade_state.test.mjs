@@ -126,6 +126,12 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
       const connectionId=randomUUID();
       sqlite.prepare("INSERT INTO source_connections(id,workspace_id,source_type,source_instance_id,secret_ciphertext,source_family,provider_type) VALUES(?,?, 'telegram','test-source','ciphertext-test-only','telegram','external_mtproto')").run(connectionId,workspaceId);
       for(const external of ['first','second'])sqlite.prepare("INSERT INTO trading_events(id,workspace_id,source_connection_id,external_event_id,source_type,raw_text,processing_status) VALUES(?,?,?,?,'telegram','test signal','READY')").run(randomUUID(),workspaceId,connectionId,external);
+      // Legacy replay generated a different UUID for the same logical trade.
+      const oldGroup=randomUUID(),newGroup=randomUUID(),oldLeg=randomUUID(),newLeg=randomUUID();
+      await db.query("INSERT INTO trading_storage.position_groups(id,workspace_id,canonical_symbol,side,order_type,runtime_group_id) VALUES($1,$2,'EURUSD','BUY','MARKET','same-logical-trade')",[oldGroup,workspaceId]);
+      await db.query("INSERT INTO trading_storage.position_legs(id,workspace_id,position_group_id,target_index,lots,runtime_leg_id) VALUES($1,$2,$3,1,0.1,'same-leg')",[oldLeg,workspaceId,oldGroup]);
+      sqlite.prepare("INSERT INTO position_groups(id,workspace_id,canonical_symbol,side,order_type,runtime_group_id) VALUES(?,?,'EURUSD','BUY','MARKET','same-logical-trade')").run(newGroup,workspaceId);
+      sqlite.prepare("INSERT INTO position_legs(id,workspace_id,position_group_id,target_index,lots,runtime_leg_id) VALUES(?,?,?,1,0.1,'same-leg')").run(newLeg,workspaceId,newGroup);
       const initial=await installD1StandbyCapture({db:adapter,authorityEpoch:4});
       assert.equal(initial.installed,true);
       let phase='seed';
@@ -136,7 +142,11 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
       assert.equal(phase,'candidate');
       assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM trading_standby_dirty_keys').get().n,0);
       assert.equal((await verifyD1StandbyCandidatePage({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'trading_workspace_access'})).count,1);
-      assert.equal(Number((await db.query('SELECT COUNT(*) n FROM trading_storage.position_groups')).rows[0].n),0);
+      assert.equal(Number((await db.query('SELECT COUNT(*) n FROM trading_storage.position_groups')).rows[0].n),1);
+      assert.equal((await db.query('SELECT id FROM trading_storage.position_groups')).rows[0].id,newGroup);
+      assert.equal((await db.query('SELECT id FROM trading_storage.position_legs')).rows[0].id,newLeg);
+      assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM position_groups').get().n,1);
+      assert.equal((await verifyD1StandbyCandidatePage({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'position_groups'})).count,1);
       assert.equal((await verifyD1StandbyCandidatePage({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'trading_events'})).count,2);
       await installD1StandbyCapture({db:adapter,authorityEpoch:4});
       assert.equal(sqlite.prepare('SELECT phase FROM trading_standby_bootstrap WHERE authority_epoch=4').get().phase,'candidate');
