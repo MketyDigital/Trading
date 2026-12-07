@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
+import {executeCompactAuthorityHandoff,verifyCompactPostgresHandoff} from '../src/persistence/trading_compact_authority_handoff.js';
+import {RETIRED_HISTORY_CONSUMER} from '../src/persistence/d1_history_retirement.js';
 import {runCompactReverseCycle,runCompactStandbyCycle,createCompactStandbyRuntime} from '../src/persistence/trading_compact_standby_runtime.js';
 import {installD1StandbyCapture,runD1StandbyBootstrapStep,verifyD1StandbyCandidatePage} from '../src/persistence/trading_standby_bootstrap.js';
 import {syncD1StandbyBatch,syncPostgresStandbyBatch,seedD1StandbyTable,verifyD1StandbyParityPage} from '../src/persistence/trading_standby_transfer.js';
@@ -158,13 +160,37 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
       assert.throws(()=>createCompactStandbyRuntime({TRADING_COMPACT_STANDBY_ENABLED:'false'},{authority:{kind:'d1',authorityEpoch:4}}),/explicit enablement/);
       const blocked=createCompactStandbyRuntime({DB:adapter,TRADING_COMPACT_STANDBY_ENABLED:'true'},{authority:{kind:'d1',authorityEpoch:3},postgresDatabase:db});
       assert.equal((await blocked.run()).ok,false);
-      // Simulate a later authority epoch only in disposable databases.
-      await db.query("UPDATE trading_storage.authority_control SET active_authority='postgres',authority_epoch=5,writes_fenced=false WHERE singleton_id=1");
-      sqlite.exec("UPDATE trading_storage_control SET active_authority='postgres',authority_epoch=5,writes_fenced=1");
+      // Execute the actual administrative handoff on disposable databases.
+      // The booleans represent simulated drained ingress/broker conditions only.
+      const evidence={ingressPaused:true,consumersPaused:true,inFlightDrained:true,uncertainBrokerOperationsReconciled:true,replicationCaughtUp:true,parityVerified:true,liveExecutionDisabled:true};
+      const handoff={db:adapter,postgresAdmin:db,current:'d1',target:'postgres',authorityEpoch:4,evidence,expectedDatabase:'trading_ci'};
+      await assert.rejects(()=>executeCompactAuthorityHandoff({...handoff,evidence:{...evidence,inFlightDrained:false}}),/required evidence/);
+      sqlite.prepare('UPDATE trading_workspace_access SET display_name=? WHERE id=?').run('pending handoff',workspaceId);
+      await assert.rejects(()=>executeCompactAuthorityHandoff(handoff),/CHECK constraint/);
+      assert.equal(sqlite.prepare('SELECT writes_fenced FROM trading_storage_control').get().writes_fenced,0);
+      assert.equal((await db.query('SELECT writes_fenced FROM trading_storage.authority_control')).rows[0].writes_fenced,true);
+      await runCompactStandbyCycle({db:adapter,postgresDatabase:db,authorityEpoch:4,maxSteps:2});
+      assert.deepEqual(await executeCompactAuthorityHandoff(handoff),{activeAuthority:'postgres',authorityEpoch:5,consumersResumed:false});
+      await verifyCompactPostgresHandoff(adapter,5);
+      await assert.rejects(()=>verifyCompactPostgresHandoff(adapter,4),/fence not established/);
       await db.query("UPDATE trading_storage.trading_workspace_access SET display_name='compact reverse cycle' WHERE id=$1",[workspaceId]);
       const reverse=await runCompactReverseCycle({db:adapter,postgresDatabase:db,authorityEpoch:5,maxSteps:2});
       assert.equal(reverse.acknowledged,1);assert.equal(reverse.pending,0);assert.equal(reverse.promotionReady,false);
       assert.equal(sqlite.prepare('SELECT display_name FROM trading_workspace_access WHERE id=?').get(workspaceId).display_name,'compact reverse cycle');
+      const returnPlan={...handoff,current:'postgres',target:'d1',authorityEpoch:5};
+      await db.query("UPDATE trading_storage.trading_workspace_access SET display_name='pending return' WHERE id=$1",[workspaceId]);
+      await assert.rejects(()=>executeCompactAuthorityHandoff(returnPlan),/compact queue not empty/);
+      assert.equal((await db.query('SELECT writes_fenced FROM trading_storage.authority_control')).rows[0].writes_fenced,false);
+      await runCompactReverseCycle({db:adapter,postgresDatabase:db,authorityEpoch:5,maxSteps:2});
+      assert.deepEqual(await executeCompactAuthorityHandoff(returnPlan),{activeAuthority:'d1',authorityEpoch:6,consumersResumed:false});
+      assert.equal(sqlite.prepare('SELECT phase FROM trading_standby_bootstrap WHERE authority_epoch=6').get().phase,'candidate');
+      assert.equal(sqlite.prepare('SELECT last_sequence FROM trading_replication_checkpoints WHERE consumer=? AND authority_epoch=6').get(RETIRED_HISTORY_CONSUMER).last_sequence,0);
+      assert.equal(sqlite.prepare('SELECT display_name FROM trading_workspace_access WHERE id=?').get(workspaceId).display_name,'pending return');
+      sqlite.prepare('UPDATE trading_workspace_access SET display_name=? WHERE id=?').run('after return',workspaceId);
+      assert.equal((await runCompactStandbyCycle({db:adapter,postgresDatabase:db,authorityEpoch:6,maxSteps:2})).pending,0);
+      assert.equal((await db.query('SELECT display_name FROM trading_storage.trading_workspace_access WHERE id=$1',[workspaceId])).rows[0].display_name,'after return');
+      await assert.rejects(()=>executeCompactAuthorityHandoff(returnPlan),/authority mismatch/);
+
 
 
 
