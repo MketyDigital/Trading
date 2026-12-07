@@ -36,6 +36,26 @@ try{
  if(proof.ok!==true){report.probe={stage:String(proof.stage||'unknown'),code:String(proof.code||'unknown')};throw Error('Standby proof failed');}
  report={...report,...proof,fileSize:db.file_size,ok:true};
  try{report.sourceQueue=tradingQueueSummary(await readTradingQueue(api));}catch(e){report.sourceQueue={verified:false,reason:'QUEUE_PROOF_UNAVAILABLE',detail:/^(Cloudflare HTTP \d{3}|Trading queue [A-Za-z ]{1,80}|Unexpected Trading queue [A-Za-z ]{1,80})$/.test(e.message)?e.message:'UNEXPECTED_QUEUE_RESPONSE'};}
+ // Diagnose queue identity without publishing IDs, unknown script names, or secrets.
+ if(report.sourceQueue?.verified===false){
+  try{
+   const matches=await api('/queues?name=mkety-trading-source-events');
+   const exact=Array.isArray(matches)?matches.filter(q=>q.queue_name==='mkety-trading-source-events'):[];
+   if(exact.length===1&&/^[a-f0-9]{32}$/i.test(exact[0].queue_id||'')){
+    const q=await api('/queues/'+exact[0].queue_id);
+    const consumers=Array.isArray(q.consumers)?q.consumers:[];
+    const producers=Array.isArray(q.producers)?q.producers:[];
+    report.queueIdentityDiagnostics={
+     consumerCount:consumers.length,reportedConsumerCount:Number.isSafeInteger(q.consumers_total_count)?q.consumers_total_count:null,
+     consumers:consumers.map(c=>({workerType:c.type==='worker',scriptMatches:c.script_name==='mkety-copier-engine',scriptNamePresent:typeof c.script_name==='string',dlqMatches:c.dead_letter_queue==='mkety-trading-source-events-dlq',dlqPresent:typeof c.dead_letter_queue==='string'&&c.dead_letter_queue.length>0,consumerIdValid:/^[a-f0-9]{32}$/i.test(c.consumer_id||'')})),
+     producerCount:producers.length,reportedProducerCount:Number.isSafeInteger(q.producers_total_count)?q.producers_total_count:null,
+     producers:producers.map(p=>({workerType:p.type==='worker',scriptMatches:p.script==='mkety-copier-engine'})),
+     paused:typeof q.settings?.delivery_paused==='boolean'?q.settings.delivery_paused:null,
+     retentionSeconds:Number.isSafeInteger(q.settings?.message_retention_period)?q.settings.message_retention_period:null
+    };
+   }else report.queueIdentityDiagnostics={exactQueueCount:exact.length};
+  }catch{report.queueIdentityDiagnostics={available:false};}
+ }
 }catch(e){report.stage=stage;report.failure=/^(Cloudflare HTTP \d+|Probe HTTP \d+|[A-Za-z ]{1,80})$/.test(e.message)?e.message:'Probe failed';}
 finally{if(attempted){try{await api('/workers/scripts/'+name,'DELETE');report.cleanup='deleted';}catch{report.cleanup='unconfirmed';}}fs.rmSync(temp,{recursive:true,force:true});console.log('Trading compact standby production proof: '+JSON.stringify(report));}
 if(!report.ok||report.cleanup!=='deleted')process.exitCode=1;
