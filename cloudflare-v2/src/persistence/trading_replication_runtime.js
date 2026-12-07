@@ -1,3 +1,4 @@
+import {createCompactStandbyRuntime} from './trading_compact_standby_runtime.js';
 import {readHistoryRetirement,retiredHistoryExistsSql} from './d1_history_retirement.js';
 import { D1ReplicationJournal } from './d1_replication_journal.js';
 import { PostgresReplicationJournal } from './postgres_replication_journal.js';
@@ -149,6 +150,7 @@ export async function createTradingReplicationRuntime(env = {}, {
   if (!env.DB || typeof env.DB.prepare !== 'function') throw new Error('D1 binding DB is required for passive replication');
   const retirement=await readHistoryRetirement(env.DB,authority.authorityEpoch);
   if(retirement){
+    if(authority.kind==='d1'&&env.TRADING_COMPACT_STANDBY_ENABLED==='true')return createCompactStandbyRuntime(env,{authority,postgresDatabase:suppliedPostgresDatabase,ClientClass});
     if(authority.kind!=='d1')throw Error('Retired history requires a verified new PostgreSQL baseline');
     return {async run(){await verifyTradingStorageAuthority(authority);return {authority:'d1',direction:'d1_to_postgres',ok:true,skipped:true,reason:'PASSIVE_REBASELINE_REQUIRED',retiredThrough:Number(retirement.retiredThrough)};},async close(){}};
   }
