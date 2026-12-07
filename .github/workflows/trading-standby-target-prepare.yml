@@ -1,0 +1,33 @@
+name: Trading Standby Target Preparation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/trading-standby-target-prepare.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: trading-standby-target-prepare
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[prepare-compact-standby]'))
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          node --check ops/trading-standby-target/bootstrap.mjs
+          node --check .github/scripts/trading_standby_target_prepare.mjs
+          node .github/scripts/trading_standby_target_prepare.mjs
+        env:
+          OCI_COOLIFY_URL: ${{ secrets.OCI_COOLIFY_URL }}
+          OCI_COOLIFY_TOKEN: ${{ secrets.OCI_COOLIFY_TOKEN }}
+          TRADING_PG_STAGING_DATABASE_URL: ${{ secrets.TRADING_PG_STAGING_DATABASE_URL }}
