@@ -36,9 +36,11 @@ export default {async fetch(req,env){
    env.DB.prepare("SELECT COUNT(*) AS n FROM destination_deliveries WHERE lease_expires_at IS NOT NULL AND julianday(lease_expires_at)>=julianday('now')"),
    env.DB.prepare("SELECT source_family,provider_type,COUNT(*) AS n FROM source_connections WHERE is_active=1 GROUP BY source_family,provider_type"),
    env.DB.prepare("SELECT platform,provider_mode,COUNT(*) AS n FROM trade_accounts WHERE is_active=1 AND execution_enabled=1 GROUP BY platform,provider_mode"),
-   env.DB.prepare("SELECT enabled FROM trading_runtime_controls WHERE control_key='live_broker_execution_enabled'")
+   env.DB.prepare("SELECT enabled FROM trading_runtime_controls WHERE control_key='live_broker_execution_enabled'"),
+   env.DB.prepare("SELECT destination_type,status,COALESCE(failure_class,'NONE') AS failure_class,COUNT(*) AS n,MIN(created_at) AS oldest,MAX(updated_at) AS newest FROM destination_deliveries WHERE status IN ('PENDING','UNCERTAIN','RETRYABLE') OR failure_class='STATE_BINDING_PENDING' OR lease_expires_at IS NOT NULL GROUP BY destination_type,status,failure_class"),
+   env.DB.prepare("SELECT COUNT(*) AS n FROM destination_deliveries WHERE lease_expires_at IS NOT NULL")
   ])).map(r=>r.results);
-  const switchPreflight={deliveryStates:Object.fromEntries(operational[0].map(r=>[r.status,Number(r.n)])),bindingPending:Number(operational[1][0].n),activeDeliveryLeases:Number(operational[2][0].n),activeSourceTypes:operational[3],activeExecutionAccountTypes:operational[4],liveExecutionDisabled:Number(operational[5][0]?.enabled)===0,quiescenceVerified:false};
+  const switchPreflight={deliveryStates:Object.fromEntries(operational[0].map(r=>[r.status,Number(r.n)])),bindingPending:Number(operational[1][0].n),activeDeliveryLeases:Number(operational[2][0].n),activeSourceTypes:operational[3],activeExecutionAccountTypes:operational[4],liveExecutionDisabled:Number(operational[5][0]?.enabled)===0,unsettledDeliveryGroups:operational[6],retainedDeliveryLeases:Number(operational[7][0].n),quiescenceVerified:false};
   return Response.json({ok:true,authority:'d1',epoch:1,pgFenced:true,sourceRows:counts.reduce((a,b)=>a+b,0),sourceCounts:Object.fromEntries(DIRTY_TABLES.map((t,i)=>[t,counts[i]])),targetCounts,missingReplicaPrivileges:missing,diagnosticRows:Number(logs.n),journalRows:Number(journal.n),captureInstalled:schema.includes('trading_standby_dirty_keys'),baseline,pending,reverseTriggers,switchPreflight,promotionReady:false},{headers:{'Cache-Control':'no-store'}});
  }catch(e){const code=String(e?.code||'');return Response.json({ok:false,stage,code:/^[0-9A-Z]{5}$/.test(code)?code:'SAFETY_GATE'},{headers:{'Cache-Control':'no-store'}});}
  finally{await client?.end().catch(()=>{});}
