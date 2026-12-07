@@ -7,11 +7,12 @@ const req=(path,method='GET')=>new Request('https://example.invalid'+path,{metho
 test('planned pause blocks every business HTTP entry before opening a database session',async()=>{
  let called=0,opened=0;
  const base={fetch:async()=>{called++;return new Response('ok')}};
- const runtime=createRuntimeControlledTradingEntrypoint({base,persistenceRuntimeFactory:async()=>{opened++;throw Error('not expected')}});
- for(const [path,method] of [['/api/v1/events','POST'],['/api/v1/admin/connections','GET'],['/api/v1/admin/connections','POST'],['/api/v1/external/mtproto/collect','POST'],['/api/v1/external/mt5/bridge','POST'],['/api/v1/integrations/ctrader/callback','GET'],['/api/webhook/telegram_bot/token','POST'],['/api/v1/mkety-admin/runtime-controls','PATCH'],['/api/v1/access/redeem','POST'],['/api/v1/webhooks/telegram-bot/source','POST']]){
+ const runtime=createRuntimeControlledTradingEntrypoint({base,bufferedSwitchIngress:async()=>new Response(JSON.stringify({ok:true,queued:true}),{status:202}),persistenceRuntimeFactory:async()=>{opened++;throw Error('not expected')}});
+ for(const [path,method] of [['/api/v1/admin/connections','GET'],['/api/v1/admin/connections','POST'],['/api/v1/external/mt5/bridge','POST'],['/api/v1/integrations/ctrader/callback','GET'],['/api/webhook/telegram_bot/token','POST'],['/api/v1/mkety-admin/runtime-controls','PATCH'],['/api/v1/access/redeem','POST']]){
   const response=await runtime.fetch(req(path,method),paused);
   assert.equal(response.status,503,path);assert.equal(response.headers.get('Retry-After'),'15');
  }
+ for(const path of ['/api/v1/events','/api/v1/external/mtproto/collect','/api/v1/webhooks/telegram-bot/source'])assert.equal((await runtime.fetch(req(path,'POST'),paused)).status,202);
  assert.equal(called,0);assert.equal(opened,0);
  for(const [path,method] of [['/','GET'],['/api/v1/health','GET'],['/api/v1/internal/source-event','POST']]){
   assert.equal((await runtime.fetch(req(path,method),paused)).status,200);
