@@ -398,6 +398,12 @@ export function createTradingV1Entrypoint({
             replicationRuntime=await replicationRuntimeFactory(env,{postgresDatabase:runtime.postgresDatabase||null});
             return replicationRuntime.run();
           };
+          if(env.TRADING_STORAGE_SWITCH_PAUSED==='true'){
+            // Keep compact catch-up available without invoking live scheduled
+            // broker, retry, VIP or source recovery work during the pause.
+            if(runMtprotoRecovery&&compactStandby)replication=await runReplication();
+            return {replication,skippedOtherScheduledWork:true,reason:'TRADING_STORAGE_SWITCH_PAUSED'};
+          }
           if(runMtprotoRecovery&&!compactStandby)replication=await runReplication();
           if (brokerRepairMaintenance) {
             if (!runMtprotoRecovery) return { replication, skipped: true, reason: 'BROKER_REPAIR_MAINTENANCE' };
