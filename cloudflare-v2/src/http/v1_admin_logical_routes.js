@@ -230,6 +230,10 @@ async function reconcileLogicalRoute(request, authorization, supabase, persisten
   // then update reusable rows, then add new selected rows. Sibling logical groups
   // are never included in the change set. A partial failure can narrow authority
   // but cannot silently broaden it; retrying the same request is idempotent.
+  if (persistenceRuntime?.routes?.reconcileSelection) {
+    try { await persistenceRuntime.routes.reconcileSelection(workspaceId, plan, scope.editingRows); }
+    catch { return json({ ok: false, reason: 'LOGICAL_ROUTE_RECONCILE_FAILED' }, 409); }
+  } else {
   if (plan.deleteIds.length) {
     try { if (persistenceRuntime) { for (const id of plan.deleteIds) await persistenceRuntime.routes.delete(workspaceId, id); } else { const { error } = await supabase.from('source_destination_routes').delete().eq('workspace_id', workspaceId).in('id', plan.deleteIds); if (error) throw error; } }
     catch { return json({ ok: false, reason: 'LOGICAL_ROUTE_RECONCILE_FAILED' }, 503); }
@@ -254,6 +258,7 @@ async function reconcileLogicalRoute(request, authorization, supabase, persisten
     catch { return json({ ok: false, reason: 'LOGICAL_ROUTE_RECONCILE_FAILED' }, 503); }
   }
 
+  }
   let logicalRoutes;
   try { logicalRoutes = await listLogicalRoutes(supabase, workspaceId, persistenceRuntime); }
   catch { return json({ ok: false, reason: 'LOGICAL_ROUTE_LIST_FAILED' }, 503); }
@@ -266,6 +271,7 @@ async function reconcileLogicalRoute(request, authorization, supabase, persisten
     && item.enabled === (body.enabled !== false)
     && sameFilters(item.filters, filters)
     && (mode === 'all' || sameStringSet(item.selectedFeedIds, selectedFeedIds))) || null;
+  if (!logicalRoute) return json({ ok: false, reason: 'LOGICAL_ROUTE_READBACK_MISMATCH' }, 409);
   return json({ ok: true, workspaceId, logicalRoute });
 }
 

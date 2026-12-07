@@ -227,7 +227,11 @@ async function updateSource(request, authorization, supabase, sourceId, persiste
   }
 
   let updated;
-  if (persistenceRuntime) {
+  const atomicFeeds = persistenceRuntime?.sourceConnections?.updateWithFeeds && hasOwn(patch, 'config') && current.source_family === 'telegram';
+  if (atomicFeeds) {
+    try { updated = await persistenceRuntime.sourceConnections.updateWithFeeds(workspaceId, sourceId, patch, desiredTelegramFeedIds(current.provider_type, patch.config)); }
+    catch { return json({ ok: false, reason: 'SOURCE_UPDATE_FAILED' }, 503); }
+  } else if (persistenceRuntime) {
     try { updated = await persistenceRuntime.sourceConnections.update(workspaceId, sourceId, patch); }
     catch { return json({ ok: false, reason: 'SOURCE_UPDATE_FAILED' }, 503); }
   } else {
@@ -236,7 +240,7 @@ async function updateSource(request, authorization, supabase, sourceId, persiste
     updated = result.data;
   }
   if (!updated) return json({ ok: false, reason: 'SOURCE_UPDATE_FAILED' }, 503);
-  if (hasOwn(patch, 'config') && updated.source_family === 'telegram') {
+  if (!atomicFeeds && hasOwn(patch, 'config') && updated.source_family === 'telegram') {
     try {
       if (persistenceRuntime) {
         const desired = desiredTelegramFeedIds(updated.provider_type, updated.config || {});

@@ -26,10 +26,60 @@ export function createTradingSourceConnectionRepository({authority,postgresDatab
  async function listRecoverableMtprotoSources(){await verifyTradingStorageAuthority(authority,{postgresDatabase});return(await query(`SELECT id,workspace_id,recovery_attempt_count,recovery_next_attempt_at,last_recovery_at,last_recovery_error_code FROM ${table} WHERE provider_type='cloudflare_container_mtproto' AND source_family='telegram' AND is_active=${d1?'1':'true'} ORDER BY id ASC`,[])).map(row=>({id:String(row.id),workspaceId:String(row.workspace_id),recoveryAttemptCount:Number(row.recovery_attempt_count||0),recoveryNextAttemptAt:row.recovery_next_attempt_at??null,lastRecoveryAt:row.last_recovery_at??null,lastRecoveryErrorCode:row.last_recovery_error_code??null}));}
  async function updateMtprotoRecoveryState(workspaceId,id,patch){const updated=await update(workspaceId,id,patch);if(!updated)throw new Error('MTProto recovery source not available');return{id:String(id),workspaceId:String(workspaceId)};}
  async function update(workspaceId,id,patch){if(!workspaceId||!id)return null;const data=clean(patch);for(const k of ['workspace_id','source_instance_id','created_at','source_family','provider_type'])if(k in data)throw new Error(`Source connection field cannot be changed: ${k}`);if(data.is_default===true)throw new Error('Use setDefaultSource to promote a source');if(!Object.keys(data).length)return getSource(workspaceId,id);data.updated_at=now();const encoded=encode(data,d1),cols=Object.keys(encoded),e=event(id,{workspace_id:String(workspaceId),id:String(id),patch:data});const sql=`UPDATE source_connections SET ${cols.map(k=>`${k}=?`).join(',')} WHERE workspace_id=? AND id=? AND EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=? AND writes_fenced=0)`,params=[...cols.map(k=>encoded[k]),String(workspaceId),String(id),authority.authorityEpoch],pgSql=`UPDATE ${table} SET ${cols.map((k,i)=>`${k}=$${i+1}${JSON_FIELDS.has(k)?'::jsonb':''}`).join(',')} WHERE workspace_id=$${cols.length+1} AND id=$${cols.length+2}`,pgParams=[...cols.map(k=>encoded[k]),String(workspaceId),String(id)];await writeOne(e,sql,params,pgSql,pgParams,{guardSql:'EXISTS(SELECT 1 FROM source_connections WHERE workspace_id=? AND id=?)',guardValues:[String(workspaceId),String(id)]});return getSource(workspaceId,id);}
+
+ async function updateWithFeeds(workspaceId,id,patch,desired){
+  if(!Array.isArray(desired))return update(workspaceId,id,patch);
+  const ws=String(workspaceId),sid=String(id),at=now(),data=clean(patch);
+  if(Object.keys(data).some(k=>!['display_name','priority','external_identity','config','updated_at'].includes(k)))throw Error('Invalid source edit fields');
+  data.updated_at=at;
+  const wanted=new Set(desired.map(String)),feedTable=d1?'source_feeds':'trading_storage.source_feeds';
+  await verifyTradingStorageAuthority(authority,{postgresDatabase});
+  const build=existing=>{
+   const result=[],found=new Set();
+   for(const row of existing){const key=String(row.provider_feed_id);found.add(key);const active=wanted.has(key);if(active!==Boolean(row.is_active))result.push({id:String(row.id),patch:{is_active:active,updated_at:at}});}
+   for(const key of wanted)if(!found.has(key))result.push({id:String(idFactory()),row:{workspace_id:ws,source_connection_id:sid,provider_feed_id:key,feed_type:'telegram_chat',is_active:true,metadata:{},created_at:at,updated_at:at}});
+   return result;
+  };
+  const feedEvent=m=>({...event(m.id,m.row?{id:m.id,row:m.row}:{id:m.id,workspace_id:ws,patch:m.patch}),entityType:'source_feed'});
+  const e=event(sid,{id:sid,workspace_id:ws,patch:data});
+  const enc=encode(data,d1),cols=Object.keys(enc);
+  if(d1){
+   const current=(await query("SELECT updated_at FROM source_connections WHERE workspace_id=? AND id=?",[ws,sid]))[0];if(!current)return null;
+   const existing=await query("SELECT id,provider_feed_id,is_active,updated_at FROM source_feeds WHERE workspace_id=? AND source_connection_id=?",[ws,sid]);
+   const auth="EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=? AND writes_fenced=0)";
+   const guard=(condition,values)=>authority.binding.prepare("INSERT INTO trading_standby_apply_guard(id) SELECT CASE WHEN ("+condition+") THEN 1 ELSE 0 END ON CONFLICT(id) DO NOTHING").bind(...values);
+   const stmts=[guard(auth,[authority.authorityEpoch]),guard("EXISTS(SELECT 1 FROM source_connections WHERE workspace_id=? AND id=? AND updated_at IS ?)",[ws,sid,current.updated_at]),guard("(SELECT count(*) FROM source_feeds WHERE workspace_id=? AND source_connection_id=?)=?",[ws,sid,existing.length])];
+   for(const row of existing)stmts.push(guard("EXISTS(SELECT 1 FROM source_feeds WHERE workspace_id=? AND source_connection_id=? AND id=? AND updated_at IS ?)",[ws,sid,row.id,row.updated_at]));
+   const journal=x=>prepareD1ReplicationAppendStatements(authority.binding,x,{now:()=>at,guardSql:auth,guardValues:[authority.authorityEpoch]}).statements;
+   stmts.push(authority.binding.prepare("UPDATE source_connections SET "+cols.map(k=>k+'=?').join(',')+" WHERE workspace_id=? AND id=?").bind(...cols.map(k=>enc[k]),ws,sid),...journal(e));
+   for(const m of build(existing)){
+    if(m.row){const row=m.row,keys=Object.keys(row);stmts.push(authority.binding.prepare("INSERT INTO source_feeds(id,"+keys.join(',')+") VALUES("+Array(keys.length+1).fill('?').join(',')+")").bind(m.id,...keys.map(k=>k==='metadata'?JSON.stringify(row[k]):k==='is_active'?Number(row[k]):row[k])));}
+    else stmts.push(authority.binding.prepare("UPDATE source_feeds SET is_active=?,updated_at=? WHERE workspace_id=? AND source_connection_id=? AND id=?").bind(Number(m.patch.is_active),at,ws,sid,m.id));
+    stmts.push(...journal(feedEvent(m)));
+   }
+   await authority.binding.batch(stmts);
+  }else await postgresDatabase.transaction(async q=>{
+   const c=(await q("SELECT active_authority,authority_epoch,writes_fenced FROM trading_storage.authority_control WHERE singleton_id=1 FOR SHARE")).rows[0];
+   if(c?.active_authority!=='postgres'||Number(c.authority_epoch)!==Number(authority.authorityEpoch)||c.writes_fenced!==false)throw Error('Source authority changed');
+   const found=(await q("SELECT id FROM "+table+" WHERE workspace_id=$1 AND id=$2 FOR UPDATE",[ws,sid])).rows[0];if(!found)throw Error('Source not found');
+   const existing=(await q("SELECT id,provider_feed_id,is_active FROM "+feedTable+" WHERE workspace_id=$1 AND source_connection_id=$2 FOR UPDATE",[ws,sid])).rows;
+   const updated=await q("UPDATE "+table+" SET "+cols.map((k,i)=>k+'=$'+(i+1)+(JSON_FIELDS.has(k)?'::jsonb':'')).join(',')+" WHERE workspace_id=$"+(cols.length+1)+" AND id=$"+(cols.length+2),[...cols.map(k=>enc[k]),ws,sid]);
+   if(updated.rowCount!==1)throw Error('Source update failed');
+   await appendPostgresReplicationEventInTransaction(q,e,{now:()=>new Date(at)});
+   for(const m of build(existing)){
+    let result;
+    if(m.row){const row=m.row,keys=Object.keys(row);result=await q("INSERT INTO "+feedTable+"(id,"+keys.join(',')+") VALUES($1,"+keys.map((k,i)=>'$'+(i+2)+(k==='metadata'?'::jsonb':'')).join(',')+")",[m.id,...keys.map(k=>k==='metadata'?JSON.stringify(row[k]):row[k])]);}
+    else result=await q("UPDATE "+feedTable+" SET is_active=$1,updated_at=$2 WHERE workspace_id=$3 AND source_connection_id=$4 AND id=$5",[m.patch.is_active,at,ws,sid,m.id]);
+    if(result.rowCount!==1)throw Error('Feed update failed');
+    await appendPostgresReplicationEventInTransaction(q,feedEvent(m),{now:()=>new Date(at)});
+   }
+  });
+  return getSource(workspaceId,id);
+ }
  async function createSource(workspaceId,input){if(!workspaceId)throw new Error('Source workspace is required');const requestedId=input?.id;const fields={...(input||{})};delete fields.id;const row=clean({...fields,workspace_id:String(workspaceId)});if(!row.source_type||!row.source_instance_id||!row.source_family||!row.provider_type||!row.secret_ciphertext)throw new Error('Source type, instance, family, provider, and encrypted ingress secret are required');if(row.is_active===undefined)row.is_active=false;if(row.is_default===undefined)row.is_default=false;if(row.settings===undefined)row.settings={};if(row.config===undefined)row.config={};if(row.health_status===undefined)row.health_status='DISABLED';if(row.priority===undefined)row.priority=0;normalizeProviderRecord({providerType:row.provider_type,sourceFamily:row.source_family,priority:row.priority});const id=String(requestedId||idFactory());row.created_at=row.created_at||now();row.updated_at=row.updated_at||now();const encoded=encode(row,d1),cols=Object.keys(encoded),e=event(id,{id,row});const sql=`INSERT INTO source_connections(id,${cols.join(',')}) SELECT ?,${cols.map(()=>'?').join(',')} WHERE EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=? AND writes_fenced=0)`,params=[id,...cols.map(k=>encoded[k]),authority.authorityEpoch],pgSql=`INSERT INTO ${table}(id,${cols.join(',')}) VALUES($1,${cols.map((_,i)=>`$${i+2}${JSON_FIELDS.has(cols[i])?'::jsonb':''}`).join(',')})`,pgParams=[id,...cols.map(k=>encoded[k])];await writeOne(e,sql,params,pgSql,pgParams);return getSource(workspaceId,id);}
  return{
   getSource,getSourceForAdmin,getMtprotoBootstrapSource,listRecoverableMtprotoSources,updateMtprotoRecoveryState,
-  update,
+  update,updateWithFeeds,
   async deleteSource(workspaceId,id){if(!workspaceId||!id)return false;const current=await getSource(workspaceId,id);if(!current)return false;const e=event(id,{id:String(id),workspace_id:String(workspaceId)},'delete');await verifyTradingStorageAuthority(authority,{postgresDatabase});if(d1){const stmt=authority.binding.prepare(`DELETE FROM source_connections WHERE workspace_id=? AND id=? AND EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=? AND writes_fenced=0)`).bind(String(workspaceId),String(id),authority.authorityEpoch);const j=prepareD1ReplicationAppendStatements(authority.binding,e,{now:()=>now(),guardSql:`EXISTS(SELECT 1 FROM source_connections WHERE workspace_id=? AND id=?) AND EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='d1' AND authority_epoch=? AND writes_fenced=0)`,guardValues:[String(workspaceId),String(id),authority.authorityEpoch],journalFirst:true});const r=await authority.binding.batch([...j.statements,stmt]);if(Number(r?.[j.statements.length]?.meta?.changes||0)!==1)throw new Error('Source delete failed or authority changed');return true;}return postgresDatabase.transaction(async q=>{const c=await q('SELECT active_authority,authority_epoch,writes_fenced FROM trading_storage.authority_control WHERE singleton_id=1 FOR SHARE'),a=c.rows?.[0];if(!a||a.active_authority!=='postgres'||Number(a.authority_epoch)!==Number(authority.authorityEpoch)||a.writes_fenced!==false)throw new Error('Trading storage authority changed or is fenced');const r=await q(`DELETE FROM ${table} WHERE workspace_id=$1 AND id=$2 RETURNING id`,[String(workspaceId),String(id)]);if(!r.rows?.[0])return false;await appendPostgresReplicationEventInTransaction(q,e,{now:()=>new Date(now())});return true;});},
   async listSources(workspaceId){if(!workspaceId)return[];await verifyTradingStorageAuthority(authority,{postgresDatabase});return(await query(`SELECT ${SELECT} FROM ${table} WHERE workspace_id=${d1?'?':'$1'} ORDER BY priority ASC`,[String(workspaceId)])).map(publicSource);},
   async listEnabledSources(workspaceId){if(!workspaceId)return[];await verifyTradingStorageAuthority(authority,{postgresDatabase});return(await query(`SELECT ${SELECT} FROM ${table} WHERE workspace_id=${d1?'?':'$1'} AND is_active=${d1?'1':'true'} ORDER BY priority ASC`,[String(workspaceId)])).map(publicSource);},
