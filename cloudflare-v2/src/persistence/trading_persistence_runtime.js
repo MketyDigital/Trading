@@ -39,7 +39,7 @@ export async function createTradingPersistenceRuntime(env = {}, { postgresDataba
   let postgresDatabase = suppliedDatabase || null;
   let ownsPostgresDatabase = false;
   if (authority.kind === 'postgres' && !postgresDatabase) {
-    postgresDatabase = await createPostgresTradingDatabase(authority.binding, { ClientClass });
+    postgresDatabase = await createPostgresTradingDatabase(authority.binding, { ClientClass, compactAuthorityEpoch: env.TRADING_COMPACT_STANDBY_ENABLED==='true'?authority.authorityEpoch:null });
     ownsPostgresDatabase = true;
   }
   const shared = { authority, postgresDatabase };
