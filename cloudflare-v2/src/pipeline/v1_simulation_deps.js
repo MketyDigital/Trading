@@ -875,7 +875,7 @@ export async function createV1SimulationDependencies({ env = {}, supabase, persi
         if (typeof persistenceRuntime.accounts?.listAccounts !== 'function') throw new Error('TRADING_ACCOUNT_REPOSITORY_UNAVAILABLE');
         const rows = await persistenceRuntime.accounts.listAccounts(workspaceId);
         const accountMap = new Map(rows.filter(row => row.is_active === true || Number(row.is_active) === 1).map(row => [String(row.id), row]));
-        const orderedAccounts = accountIds.map(id => accountMap.get(id)).filter(Boolean);
+        const orderedAccounts = [...new Set(accountIds.map(ref => text(ref).replace(/^trade-account:/, '')))].map(id => accountMap.get(id)).filter(Boolean);
         return decorateFollowerAccounts(await hydrateMissingAccountCatalogs(orderedAccounts, { supabase, env, accountCatalogLoader, persistenceRuntime }), followerLinksByAccount);
       }
       const { data, error } = await supabase
@@ -883,10 +883,10 @@ export async function createV1SimulationDependencies({ env = {}, supabase, persi
         .select('*')
         .eq('workspace_id', workspaceId)
         .eq('is_active', true)
-        .in('id', accountIds);
+        .in('id', [...new Set(accountIds.map(ref => text(ref).replace(/^trade-account:/, '')))]);
       if (error) throw new Error(`failed to load routed execution accounts: ${error.message || 'database error'}`);
       const accountMap = new Map((data || []).map((row) => [String(row.id), row]));
-      const orderedAccounts = accountIds.map((id) => accountMap.get(id)).filter(Boolean);
+      const orderedAccounts = [...new Set(accountIds.map(ref => text(ref).replace(/^trade-account:/, '')))].map(id => accountMap.get(id)).filter(Boolean);
       return decorateFollowerAccounts(await hydrateMissingAccountCatalogs(orderedAccounts, { supabase, env, accountCatalogLoader }), followerLinksByAccount);
     },
     async instrumentProvider(account, intent) {
