@@ -28,7 +28,7 @@ export function createTradingAccountFollowerRepository({ authority, postgresData
       const guard = [guardSql, authorityGuard].filter(Boolean).map((part) => `(${part})`).join(' AND ');
       const journal = prepareD1ReplicationAppendStatements(authority.binding, e, { now, guardSql: guard, guardValues: [...guardValues, authority.authorityEpoch] });
       const result = await authority.binding.batch([write, ...journal.statements]);
-      if (Number(result?.[0]?.meta?.changes || 0) !== 1) throw new Error('Follower link write did not apply or authority changed');
+      if (Number(result?.[0]?.meta?.changes || 0) < 1) throw new Error('Follower link write did not apply or authority changed');
       return;
     }
     await postgresDatabase.transaction(async (q) => {
