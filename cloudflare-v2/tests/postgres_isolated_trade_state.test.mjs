@@ -146,8 +146,8 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
     const password=randomBytes(32).toString('hex');
     await provisionReplicaRole(db,{password,expectedDatabase:'trading_ci'});
     await assert.rejects(prepareTradingStandbyTarget(db,{expectedDatabase:'mkety'}),/identity gate/);
-    const proof=await prepareTradingStandbyTarget(db,{expectedDatabase:'trading_ci'});
-    assert.equal(proof.replicaTables,28);assert.equal(proof.promotionReady,false);
+    const targetProof=await prepareTradingStandbyTarget(db,{expectedDatabase:'trading_ci'});
+    assert.equal(targetProof.replicaTables,28);assert.equal(targetProof.promotionReady,false);
     assert.equal((await prepareTradingStandbyTarget(db,{expectedDatabase:'trading_ci'})).ok,true);
     const replicaUrl=new URL(url);replicaUrl.username='trading_replica_vpc';replicaUrl.password=password;
     const replica=await createPostgresTradingDatabase({connectionString:replicaUrl.toString()});
