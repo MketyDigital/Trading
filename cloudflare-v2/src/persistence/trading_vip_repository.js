@@ -42,7 +42,7 @@ export function createTradingVIPRepository({ authority, postgresDatabase, idFact
       const guardValues = type === 'trading_vip_member' ? [String(full.workspace_id), Number(full.telegram_id), authority.authorityEpoch] : [id, authority.authorityEpoch];
       const journal = prepareD1ReplicationAppendStatements(authority.binding, e, { now: () => now(), guardSql: `${guard} AND ${authSql()}`, guardValues });
       const results = await authority.binding.batch([insert, ...journal.statements]);
-      if (Number(results?.[0]?.meta?.changes || 0) !== 1) throw new Error('VIP write failed or authority changed');
+      if (Number(results?.[0]?.meta?.changes || 0) < 1) throw new Error('VIP write failed or authority changed');
     } else {
       await postgresDatabase.transaction(async (q) => {
         const control = await q('SELECT active_authority,authority_epoch,writes_fenced FROM trading_storage.authority_control WHERE singleton_id=1 FOR SHARE');
@@ -74,7 +74,7 @@ export function createTradingVIPRepository({ authority, postgresDatabase, idFact
       if (d1) {
         const update = authority.binding.prepare(`UPDATE ${deposits} SET status=? WHERE workspace_id=? AND id=? AND status='pending' AND ${authSql()}`).bind(status, String(workspaceId), String(id), authority.authorityEpoch);
         const journal = prepareD1ReplicationAppendStatements(authority.binding, e, { now: () => now(), guardSql: `EXISTS(SELECT 1 FROM ${deposits} WHERE workspace_id=? AND id=? AND status=?) AND ${authSql()}`, guardValues: [String(workspaceId), String(id), status, authority.authorityEpoch] });
-        const result = await authority.binding.batch([update, ...journal.statements]); if (Number(result?.[0]?.meta?.changes || 0) !== 1) return null;
+        const result = await authority.binding.batch([update, ...journal.statements]); if (Number(result?.[0]?.meta?.changes || 0) < 1) return null;
       } else await postgresDatabase.transaction(async (q) => {
         const control = await q('SELECT active_authority,authority_epoch,writes_fenced FROM trading_storage.authority_control WHERE singleton_id=1 FOR SHARE'); const c = control.rows?.[0];
         if (!c || c.active_authority !== 'postgres' || Number(c.authority_epoch) !== Number(authority.authorityEpoch) || c.writes_fenced !== false) throw new Error('Trading storage authority changed or is fenced');
