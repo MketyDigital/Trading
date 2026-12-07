@@ -17,3 +17,15 @@ test('missing route update or delete cannot create a phantom replication event',
 test('source-scoped route lookup excludes disabled and unrelated routes',async()=>{const s=setup();s.sqlite.exec("INSERT INTO source_connections(id,workspace_id,source_type,source_instance_id,secret_ciphertext,source_family,provider_type) VALUES('other','ws','telegram','s2','enc','telegram','telegram_bot_api')");await s.repo.insert({workspace_id:'ws',source_connection_id:'src',destination_id:'dst',route_name:'Main',priority:10,is_active:true});await s.repo.insert({workspace_id:'ws',source_connection_id:'other',destination_id:'dst',route_name:'Other',priority:1,is_active:true});assert.deepEqual((await s.repo.listActiveBySource('ws','src')).map(x=>x.route_name),['Main']);await s.repo.update('ws','route-1',{is_active:false});assert.deepEqual(await s.repo.listActiveBySource('ws','src'),[]);assert.deepEqual(await s.repo.listActiveBySource('foreign','other'),[]);s.sqlite.close();});
 
 test('batched feed authority accepts only active feeds or explicitly retained existing IDs within source scope',async()=>{const s=setup();try{s.sqlite.exec("INSERT INTO source_feeds(id,workspace_id,source_connection_id,provider_feed_id,is_active) VALUES('active','ws','src','one',1),('inactive','ws','src','two',0)");assert.equal((await s.repo.validateAuthority('ws','src','dst',['active'])).ok,true);assert.equal((await s.repo.validateAuthority('ws','src','dst',['active','inactive'])).ok,false);assert.equal((await s.repo.validateAuthority('ws','src','dst',['active','inactive'],['inactive'])).ok,true);assert.equal((await s.repo.validateAuthority('ws','src','dst',['missing'],['missing'])).ok,false);}finally{s.sqlite.close();}});
+
+test('atomic channel replacement preserves retained routes and rolls back on failed insert',async()=>{const s=setup();try{
+s.sqlite.exec("CREATE TABLE trading_standby_apply_guard(id INTEGER PRIMARY KEY CHECK(id=1)); INSERT INTO source_feeds(id,workspace_id,source_connection_id,provider_feed_id,is_active) VALUES('a','ws','src','one',1),('b','ws','src','two',1),('c','ws','src','three',1)");
+const common={source_connection_id:'src',destination_id:'dst',route_name:'Main',priority:10,is_active:true,filters:{}};
+const a=await s.repo.insert({...common,workspace_id:'ws',source_feed_id:'a'}),b=await s.repo.insert({...common,workspace_id:'ws',source_feed_id:'b'});
+const plan={deleteIds:[b.id],updates:[],inserts:[{...common,source_feed_id:'c'}]};
+await assert.rejects(()=>s.repo.reconcileSelection('ws',{...plan,inserts:[{...common,source_feed_id:'missing'}]},[a,b]));
+assert.deepEqual((await s.repo.list('ws')).map(x=>x.source_feed_id).sort(),['a','b']);
+await s.repo.reconcileSelection('ws',plan,[a,b]);
+const rows=await s.repo.list('ws');assert.deepEqual(rows.map(x=>x.source_feed_id).sort(),['a','c']);assert.equal(rows.find(x=>x.source_feed_id==='a').id,a.id);
+await assert.rejects(()=>s.repo.reconcileSelection('ws',plan,[a,b]));
+}finally{s.sqlite.close();}});
