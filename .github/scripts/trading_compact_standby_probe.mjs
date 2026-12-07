@@ -8,7 +8,7 @@ const d1='4f00d59a-3d90-4146-832d-36230d5648bb',hd='23f3d235f6ee4582924d666cf03b
 if(!/^[a-f0-9]{32}$/i.test(account||'')||!token||!/^\d+$/.test(runId||''))throw Error('Protected inputs unavailable');
 const base='https://api.cloudflare.com/client/v4/accounts/'+account,name='trading-compact-standby-proof-'+runId,temp=resolve('cloudflare-v2/.'+name);
 let attempted=false,stage='inventory',report={ok:false,cleanup:'not_created'};
-async function api(path,method='GET'){const r=await fetch(base+path,{method,headers:{Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(30000)});const body=await r.json();if(!r.ok||body.success!==true)throw Error('Cloudflare HTTP '+r.status);return body.result;}
+async function api(path,method='GET',payload){const r=await fetch(base+path,{method,headers:{Authorization:'Bearer '+token,...(payload===undefined?{}:{'Content-Type':'application/json'})},...(payload===undefined?{}:{body:JSON.stringify(payload)}),redirect:'error',signal:AbortSignal.timeout(30000)});const body=await r.json();if(!r.ok||body.success!==true)throw Error('Cloudflare HTTP '+r.status);return body.result;}
 try{
  const settings=await api('/workers/scripts/mkety-copier-engine/settings');
  if(!settings.bindings?.some(x=>x.name==='DB'&&x.type==='d1'&&x.id===d1)||!settings.bindings.some(x=>x.name==='TRADING_PG'&&x.type==='hyperdrive'&&x.id===hd))throw Error('Production binding mismatch');
@@ -35,7 +35,7 @@ try{
  if(!proof)throw Error('Probe HTTP '+lastStatus);
  if(proof.ok!==true){report.probe={stage:String(proof.stage||'unknown'),code:String(proof.code||'unknown')};throw Error('Standby proof failed');}
  report={...report,...proof,fileSize:db.file_size,ok:true};
- try{report.sourceQueue=tradingQueueSummary(await readTradingQueue(api));}catch{report.sourceQueue={verified:false,reason:'QUEUE_PROOF_UNAVAILABLE'};}
+ try{report.sourceQueue=tradingQueueSummary(await readTradingQueue(api));}catch(e){report.sourceQueue={verified:false,reason:'QUEUE_PROOF_UNAVAILABLE',detail:/^(Cloudflare HTTP \d{3}|Trading queue [A-Za-z ]{1,80}|Unexpected Trading queue [A-Za-z ]{1,80})$/.test(e.message)?e.message:'UNEXPECTED_QUEUE_RESPONSE'};}
 }catch(e){report.stage=stage;report.failure=/^(Cloudflare HTTP \d+|Probe HTTP \d+|[A-Za-z ]{1,80})$/.test(e.message)?e.message:'Probe failed';}
 finally{if(attempted){try{await api('/workers/scripts/'+name,'DELETE');report.cleanup='deleted';}catch{report.cleanup='unconfirmed';}}fs.rmSync(temp,{recursive:true,force:true});console.log('Trading compact standby production proof: '+JSON.stringify(report));}
 if(!report.ok||report.cleanup!=='deleted')process.exitCode=1;
