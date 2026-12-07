@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
+import {runCompactStandbyCycle,createCompactStandbyRuntime} from '../src/persistence/trading_compact_standby_runtime.js';
 import {installD1StandbyCapture,runD1StandbyBootstrapStep,verifyD1StandbyCandidatePage} from '../src/persistence/trading_standby_bootstrap.js';
 import {syncD1StandbyBatch,syncPostgresStandbyBatch,seedD1StandbyTable,verifyD1StandbyParityPage} from '../src/persistence/trading_standby_transfer.js';
 import { randomUUID,randomBytes } from 'node:crypto';
@@ -97,7 +98,7 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
       const dir=new URL('../db/d1-migrations/',import.meta.url);
       for(const file of readdirSync(dir).filter(x=>x.endsWith('.sql')).sort())sqlite.exec(readFileSync(new URL(file,dir),'utf8'));
       sqlite.exec('PRAGMA foreign_keys=ON');for(const ddl of d1DirtyCaptureDDL())sqlite.exec(ddl);
-      const adapter={prepare(sql){return{sql,args:[],bind(...args){return{sql,args,first:async()=>sqlite.prepare(sql).get(...args)??null,all:async()=>({success:true,results:sqlite.prepare(sql).all(...args)}),run:async()=>({success:true,meta:{changes:Number(sqlite.prepare(sql).run(...args).changes)}})}},first:async()=>sqlite.prepare(sql).get()??null}},async batch(stmts){sqlite.exec('BEGIN');try{const results=stmts.map(({sql,args})=>{const stmt=sqlite.prepare(sql);if(/^SELECT/i.test(sql))return{success:true,results:stmt.all(...args)};return{success:true,meta:{changes:Number(stmt.run(...args).changes)}}});sqlite.exec('COMMIT');return results;}catch(e){sqlite.exec('ROLLBACK');throw e;}}};
+      const adapter={prepare(sql){return{sql,args:[],bind(...args){return{sql,args,first:async()=>sqlite.prepare(sql).get(...args)??null,all:async()=>({success:true,results:sqlite.prepare(sql).all(...args)}),run:async()=>({success:true,meta:{changes:Number(sqlite.prepare(sql).run(...args).changes)}})}},first:async()=>sqlite.prepare(sql).get()??null,all:async()=>({success:true,results:sqlite.prepare(sql).all()})}},async batch(stmts){sqlite.exec('BEGIN');try{const results=stmts.map(({sql,args})=>{const stmt=sqlite.prepare(sql);if(/^SELECT/i.test(sql))return{success:true,results:stmt.all(...args)};return{success:true,meta:{changes:Number(stmt.run(...args).changes)}}});sqlite.exec('COMMIT');return results;}catch(e){sqlite.exec('ROLLBACK');throw e;}}};
       // PG -> D1: use a genuine workspace row and existing schema definitions.
       sqlite.exec("UPDATE trading_storage_control SET active_authority='postgres',authority_epoch=3,writes_fenced=1");
       await db.query("UPDATE trading_storage.trading_workspace_access SET display_name='reverse synced' WHERE id=$1",[workspaceId]);
@@ -139,6 +140,15 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
       assert.equal((await verifyD1StandbyCandidatePage({db:adapter,postgresDatabase:db,authorityEpoch:4,table:'trading_events'})).count,2);
       await installD1StandbyCapture({db:adapter,authorityEpoch:4});
       assert.equal(sqlite.prepare('SELECT phase FROM trading_standby_bootstrap WHERE authority_epoch=4').get().phase,'candidate');
+      sqlite.prepare('UPDATE trading_workspace_access SET display_name=? WHERE id=?').run('continuous sync',workspaceId);
+      const cycle=await runCompactStandbyCycle({db:adapter,postgresDatabase:db,authorityEpoch:4,maxSteps:2});
+      assert.equal(cycle.ok,true);assert.equal(cycle.phase,'candidate');assert.equal(cycle.acknowledged,1);assert.equal(cycle.pending,0);assert.equal(cycle.promotionReady,false);
+      const idle=await runCompactStandbyCycle({db:adapter,postgresDatabase:db,authorityEpoch:4,maxSteps:2});
+      assert.equal(idle.steps,1);assert.equal(idle.acknowledged,0);
+      assert.throws(()=>createCompactStandbyRuntime({TRADING_COMPACT_STANDBY_ENABLED:'false'},{authority:{kind:'d1',authorityEpoch:4}}),/explicit enablement/);
+      const blocked=createCompactStandbyRuntime({DB:adapter,TRADING_COMPACT_STANDBY_ENABLED:'true'},{authority:{kind:'d1',authorityEpoch:3},postgresDatabase:db});
+      assert.equal((await blocked.run()).ok,false);
+
 
 
     }finally{sqlite.close();}
