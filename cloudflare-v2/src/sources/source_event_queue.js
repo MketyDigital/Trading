@@ -83,10 +83,12 @@ export function createSourceEventQueue({
 
     // Only trusted, already authenticated Worker ingress may enqueue this
     // envelope. Preserve raw V1 semantics (including edit/reply lineage).
-    // Never store bearer tokens, source secrets or signature headers.
+    // Never store bearer tokens, source secrets or incoming signature headers.
+    // A queue-only proof binds the payload to its source's current secret.
     async enqueueAuthenticatedRawEvent(source, rawBody) {
-      if (!queue?.send || !source?.id || typeof rawBody!=='string') throw new TypeError('authenticated source event is required');
-      const payload={version:'mkety.source-event.raw.v1',sourceId:String(source.id),rawBody};
+      if (!queue?.send || !source?.id || !source?.secret || typeof rawBody!=='string') throw new TypeError('authenticated source event is required');
+      const proof=await signSourcePayload(rawBody,'switch-buffered-v1:'+source.id,source.secret);
+      const payload={version:'mkety.source-event.raw.v1',sourceId:String(source.id),rawBody,proof};
       if(new TextEncoder().encode(JSON.stringify(payload)).byteLength>120*1024)throw Error('SOURCE_QUEUE_BODY_TOO_LARGE');
       await queue.send(payload);
       return {queued:true};
@@ -108,6 +110,8 @@ export function createSourceEventQueue({
       let rawBody;
       if(envelope.version==='mkety.source-event.raw.v1'){
         if(typeof envelope.rawBody!=='string'||new TextEncoder().encode(envelope.rawBody).byteLength>120*1024)throw Error('invalid buffered source event');
+        const expected=await signSourcePayload(envelope.rawBody,'switch-buffered-v1:'+sourceId,source.secret);
+        if(expected!==envelope.proof)throw Error('buffered source authentication changed');
         rawBody=envelope.rawBody;
       }else{
         const event = sanitizeNativeEvent(envelope.event);
