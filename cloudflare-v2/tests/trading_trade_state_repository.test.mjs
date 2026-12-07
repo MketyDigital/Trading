@@ -636,3 +636,27 @@ test('identical confirmed broker observations update only the local cursor and p
 });
 
 test('D1-only history retirement preserves conditional repair claims without routine snapshots',async()=>{const s=testStore(),store=createTradingTradeStatePersistence({authority:s.authority});try{const at=Date.now();await store.saveGroup({...group,updatedAt:at-1000});s.sqlite.exec("INSERT INTO trading_replication_checkpoints VALUES('trading-d1-only-retired-history-v1','d1_to_postgres',1,1,CURRENT_TIMESTAMP)");const snap=await store.loadGroupForRepair(group.workspaceId,group.id);await store.recordBrokerObservation(group.workspaceId,group.id,group.legs[0].legId,{observedAt:at,status:'NO_CHANGE',snapshotFingerprint:'p'});assert.equal(s.sqlite.prepare('SELECT COUNT(*) n FROM trading_replication_journal').get().n,1);await assert.rejects(()=>store.saveGroup({...snap.group,updatedAt:at+1000},{expectedVersion:snap.version}),/TRADE_STATE_REPAIR_VERSION_CONFLICT/);const fresh=await store.loadGroupForRepair(group.workspaceId,group.id);await store.saveGroup({...fresh.group,updatedAt:at+2000},{expectedVersion:fresh.version});const rows=s.sqlite.prepare('SELECT payload_json FROM trading_replication_journal ORDER BY sequence').all();assert.equal(rows.length,2);assert.equal(JSON.parse(rows[1].payload_json)[0],'mkety-trading-journal:receipt:v1');assert.ok(rows[1].payload_json.length<120);await assert.rejects(()=>store.saveGroup({...fresh.group,updatedAt:at+2000},{expectedVersion:fresh.version}),/TRADE_STATE_REPAIR_VERSION_CONFLICT/);}finally{s.sqlite.close()}});
+
+test('compact standby dirty triggers do not reject committed new trade groups or broker observations', async () => {
+ const setup=testStore();
+ const {d1DirtyCaptureDDL}=await import('../src/persistence/trading_dirty_keys.js');
+ // Install the exact production trigger definitions for the two state tables.
+ for(const sql of d1DirtyCaptureDDL())if(sql.startsWith('CREATE TABLE')||/standby_dirty_position_(groups|legs)_/.test(sql))setup.sqlite.exec(sql);
+ // Cloudflare reports the delta in sqlite3_total_changes(), including triggers.
+ const originalPrepare=setup.binding.prepare.bind(setup.binding);
+ setup.binding.prepare=sql=>{
+   const stmt=originalPrepare(sql),run=stmt.run;
+   stmt.run=()=>{const before=setup.sqlite.prepare('SELECT total_changes() n').get().n;const result=run();return {...result,meta:{...result.meta,changes:setup.sqlite.prepare('SELECT total_changes() n').get().n-before}};};
+   return stmt;
+ };
+ const store=createTradingTradeStatePersistence({authority:setup.authority});
+ const at=Date.now();
+ await store.saveGroup({...group,createdAt:at,updatedAt:at,status:'PLANNED',legs:group.legs.map(l=>({...l,status:'PLANNED',brokerPositionId:null}))});
+ assert.equal((await store.loadGroup(group.workspaceId,group.id)).status,'PLANNED');
+ await store.saveGroup({...group,createdAt:at,updatedAt:at+1});
+ assert.equal((await store.loadGroup(group.workspaceId,group.id)).legs[0].brokerPositionId,'position-1');
+ assert.equal((await store.recordBrokerObservation(group.workspaceId,group.id,group.legs[0].legId,{observedAt:at+2,status:'NO_CHANGE'})).outcome,'APPLIED');
+ assert.equal((await store.recordBrokerObservation(group.workspaceId,group.id,group.legs[0].legId,{observedAt:at+2,status:'NO_CHANGE'})).outcome,'STALE');
+ assert.equal(setup.sqlite.prepare("SELECT count(*) n FROM trading_standby_dirty_keys WHERE table_name IN ('position_groups','position_legs')").get().n,2);
+ setup.sqlite.close();
+});

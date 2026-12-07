@@ -287,7 +287,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
         await verifyTradingStorageAuthority(authority,{postgresDatabase});
         throw new Error('TRADE_STATE_REPAIR_VERSION_CONFLICT');
       }
-      if (Number(results?.[claimGuard ? 2 : 0]?.meta?.changes || 0) !== 1) {
+      if (Number(results?.[claimGuard ? 2 : 0]?.meta?.changes || 0) < 1) {
         await verifyTradingStorageAuthority(authority, { postgresDatabase });
         throw new Error('RECONCILED_TERMINAL_LEG_CONFLICT');
       }
@@ -609,7 +609,7 @@ export function createTradingTradeStatePersistence({ authority, postgresDatabase
       }
       statements.push(update);
       const results = await authority.binding.batch(statements);
-      if (Number(results?.[statements.length-1]?.meta?.changes || 0) !== 1) {
+      if (Number(results?.[statements.length-1]?.meta?.changes || 0) < 1) {
         await verifyTradingStorageAuthority(authority, { postgresDatabase });
         return { outcome: 'STALE' };
       }

@@ -653,3 +653,16 @@ test('balance-percent planning delegates to broker-authoritative sizing without 
   assert.equal(instrument.balancePercentLots,0.25);
   assert.equal(instrument.brokerSizing.percent,2);
 });
+
+test('authoritative runtime resolves prefixed broker routes without dropping MT5 or cTrader accounts', async () => {
+ const accounts=['mt5','ctrader'].map(platform=>({...demoFixedAccount({catalog:[{platformSymbol:'XAUUSD'}]}),id:'acct-'+platform,platform,is_active:true,workspace_id:'workspace-1'}));
+ const runtime={
+ routes:{listActiveBySource:async()=>accounts.map(a=>({source_connection_id:'source-1',destination_id:'dest-'+a.platform,is_active:true,source_feed_id:'feed-1',filters:{}}))},
+ sourceFeeds:{findActiveFeed:async()=>({id:'feed-1'})},
+ destinations:{listDestinationsByIds:async()=>accounts.map(a=>({id:'dest-'+a.platform,destination_ref:'trade-account:'+a.id,destination_type:'broker_account',is_active:true}))},
+ accounts:{listAccounts:async()=>[...accounts,{...accounts[0],id:'unrouted'}]},
+ accountFollowers:{listEnabledByParents:async()=>[]}
+ };
+ const deps=await createV1SimulationDependencies({env:baseEnv(),persistenceRuntime:runtime,sourceId:'source-1',event:{workspace_hint:'workspace-1',source:{external_id:'-1001'},metadata:{native_identity:{chat_id:'-1001'}}},interpretation:{status:'READY',intent:{symbol:{canonical:'XAUUSD'}}}});
+ assert.deepEqual((await deps.accountProvider()).map(a=>a.id),['acct-mt5','acct-ctrader']);
+});

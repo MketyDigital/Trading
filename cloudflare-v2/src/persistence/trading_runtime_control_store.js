@@ -84,7 +84,7 @@ export function createTradingRuntimeControlStore({ authority, postgresDatabase, 
         guardValues: [authority.authorityEpoch],
       });
       const results = await authority.binding.batch([controlWrite, ...statements]);
-      if (Number(results?.[0]?.meta?.changes || 0) !== 1) throw new Error('Trading storage authority changed during runtime-control update');
+      if (Number(results?.[0]?.meta?.changes || 0) < 1) throw new Error('Trading storage authority changed during runtime-control update');
     } else {
       await postgresDatabase.transaction(async query => {
         const authorityResult = await query(`

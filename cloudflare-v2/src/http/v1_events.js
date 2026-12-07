@@ -155,6 +155,10 @@ export async function handleV1EventsRequest(request, env = {}, {
       operationJournal = null;
     }
     const journalLifecycle = async (payload) => {
+      if (env.TRADING_SIGNAL_INCIDENT_DIAGNOSTICS === 'true' && payload.result?.ok) {
+        const code = value => /^[A-Z][A-Z0-9_]{0,79}$/.test(String(value || '')) ? String(value) : 'UNKNOWN';
+        console.info(JSON.stringify({ event: 'trading_signal_outcome', interpretation: code(payload.result?.interpretation?.status), duplicate: payload.result?.duplicate === true, planning: code(payload.simulation?.status), reason: code(payload.simulation?.reason), accounts: (payload.simulation?.accounts || []).slice(0,30).map(a=>({status:code(a.status),reason:code(a.reason),actions:Array.isArray(a.actions)?a.actions.length:0})), execution:code(payload.execution?.status), destination:code(payload.destinations?.status) }));
+      }
       if (!operationJournal || (persistenceRuntime?.authority?.kind==='d1' && env.TRADING_PERSIST_OPERATION_LOGS==='false')) return;
       try {
         const rows = buildV1LifecycleEvidence({ sourceId, ...payload });
