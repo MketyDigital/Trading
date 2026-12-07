@@ -1,0 +1,39 @@
+name: Trading Compact Standby Bootstrap
+on:
+  workflow_run:
+    workflows: [Production Cloudflare Deploy]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: trading-compact-standby-bootstrap
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       contains(github.event.workflow_run.head_commit.message, '[enable-compact-standby]'))
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+        working-directory: cloudflare-v2
+      - run: |
+          node --check .github/scripts/trading_compact_standby_bootstrap.mjs
+          node --check .github/scripts/trading_compact_standby_bootstrap_worker.mjs
+          node .github/scripts/trading_compact_standby_bootstrap.mjs
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
