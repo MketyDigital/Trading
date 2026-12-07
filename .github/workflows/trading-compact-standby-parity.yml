@@ -1,5 +1,8 @@
 name: Trading Compact Standby Parity
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/trading-compact-standby-parity.yml']
   workflow_run:
     workflows: [Trading Compact Standby Bootstrap]
     types: [completed]
@@ -12,7 +15,7 @@ concurrency:
 jobs:
   parity:
     if: >-
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' ||
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' ||
       github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
