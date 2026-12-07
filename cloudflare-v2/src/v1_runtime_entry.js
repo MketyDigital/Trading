@@ -1,6 +1,7 @@
 import { createTradingConnectionsEntrypoint } from './v1_connections_entry.js';
 import { resolveTradingAccessRuntimeControl } from './persistence/supabase_runtime_control_store.js';
 import { tradingAccessDisabledResponse } from './security/trading_runtime_access.js';
+import {handleBufferedSwitchIngress,isBufferedSwitchIngress} from './persistence/trading_switch_buffered_ingress.js';
 import { switchAdmissionPaused,allowsPausedTradingRequest,pausedTradingResponse,deferPausedTradingQueue } from './persistence/trading_switch_admission.js';
 import { createTradingPersistenceRuntime } from './persistence/trading_persistence_runtime.js';
 
@@ -27,6 +28,7 @@ export function createRuntimeControlledTradingEntrypoint({
   tradingAccessResolver = resolveTradingAccessRuntimeControl,
   persistenceRuntimeFactory = null,
   persistenceRuntimeEnabled = () => true,
+  bufferedSwitchIngress = handleBufferedSwitchIngress,
 } = {}) {
   const runtimeFactory = persistenceRuntimeFactory;
   const usePersistenceRuntime = (env = {}) => Boolean(runtimeFactory && persistenceRuntimeEnabled(env));
@@ -37,6 +39,7 @@ export function createRuntimeControlledTradingEntrypoint({
   return {
     async fetch(request, env, ctx) {
       const url = new URL(request.url);
+      if(switchAdmissionPaused(env)&&isBufferedSwitchIngress(request))return bufferedSwitchIngress(request,env);
       if(switchAdmissionPaused(env)&&!allowsPausedTradingRequest(request))return pausedTradingResponse();
       if (!activeBase) return tradingRuntimeUnavailableResponse();
       if (!requiresTradingRuntimeGate(url.pathname)) {
