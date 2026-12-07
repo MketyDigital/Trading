@@ -77,6 +77,8 @@ export async function executeCompactAuthorityHandoff({db,postgresAdmin,current,t
   await postgresAdmin.transaction(async query=>{
    await pgGate(query,current,epoch,expectedDatabase);
    await verifyCompactPostgresHandoff(db,epoch);
+   const d1Ready=await db.prepare('SELECT ('+noD1Pending+' AND '+noLiveD1+') AS ready').first();
+   if(Number(d1Ready?.ready)!==1)throw Error('D1 return preflight blocked');
    await pgTransition(query,current,target,epoch,next,at);
   });
   await d1Transition(db,current,target,epoch,next,at);
