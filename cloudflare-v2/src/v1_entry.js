@@ -393,10 +393,12 @@ export function createTradingV1Entrypoint({
         try {
           runtime = await persistenceRuntimeFactory(env);
           let replication = { ok: true, skipped: true };
-          if (runMtprotoRecovery) {
-            replicationRuntime = await replicationRuntimeFactory(env, { postgresDatabase: runtime.postgresDatabase || null });
-            replication = await replicationRuntime.run();
-          }
+          const compactStandby=env.TRADING_COMPACT_STANDBY_ENABLED==='true';
+          const runReplication=async()=>{
+            replicationRuntime=await replicationRuntimeFactory(env,{postgresDatabase:runtime.postgresDatabase||null});
+            return replicationRuntime.run();
+          };
+          if(runMtprotoRecovery&&!compactStandby)replication=await runReplication();
           if (brokerRepairMaintenance) {
             if (!runMtprotoRecovery) return { replication, skipped: true, reason: 'BROKER_REPAIR_MAINTENANCE' };
             const repair = configuredBrokerTpProtectionRuntime || brokerTpProtectionRuntime;
@@ -429,6 +431,12 @@ export function createTradingV1Entrypoint({
             maintenanceDue ? orphanRuntime(env, { ctx, persistenceRuntime: runtime }) : Promise.resolve({ skipped: true, reason: 'MAINTENANCE_INTERVAL' }),
             mtprotoRuntime(env, { ctx, persistenceRuntime: runtime }),
           ]) : Array.from({ length: 6 }, () => ({ status: 'fulfilled', value: { skipped: true } }));
+          // Standby latency/failure must not suppress live recovery and broker
+          // protection work. Run the bounded compact consumer after those tasks.
+          if(runMtprotoRecovery&&compactStandby&&!brokerRepairMaintenance){
+            try{replication=await runReplication();}
+            catch{replication={ok:false,mode:'compact',reason:'COMPACT_STANDBY_RUNTIME_UNAVAILABLE',promotionReady:false};}
+          }
           return {
             replication,
             ...(vipLifecycle ? { vipLifecycle } : {}),

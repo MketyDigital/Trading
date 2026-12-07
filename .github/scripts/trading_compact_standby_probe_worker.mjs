@@ -23,8 +23,14 @@ export default {async fetch(req,env){
   const permissions=(await client.query("SELECT name,has_table_privilege(current_user,'trading_storage.'||name,'SELECT') AS readable,has_table_privilege(current_user,'trading_storage.'||name,'INSERT') AND has_table_privilege(current_user,'trading_storage.'||name,'UPDATE') AND has_table_privilege(current_user,'trading_storage.'||name,'DELETE') AS writable FROM unnest($1::text[]) AS t(name)",[tableNames])).rows;
   const missing=permissions.filter(x=>!x.readable||!x.writable).map(x=>x.name);
   const targetCounts={};for(const t of permissions.filter(x=>x.readable)){targetCounts[t.name]=Number((await client.query('SELECT count(*)::integer AS n FROM trading_storage."'+t.name+'"')).rows[0].n);}
+  const reverseTriggers=Number((await client.query("SELECT count(*)::integer n FROM pg_trigger g JOIN pg_class c ON c.oid=g.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='trading_storage' AND c.relname=ANY($1::text[]) AND g.tgname='standby_dirty' AND g.tgenabled='O' AND NOT g.tgisinternal",[tableNames])).rows[0].n);
   await client.query('ROLLBACK');
-  return Response.json({ok:true,authority:'d1',epoch:1,pgFenced:true,sourceRows:counts.reduce((a,b)=>a+b,0),sourceCounts:Object.fromEntries(DIRTY_TABLES.map((t,i)=>[t,counts[i]])),targetCounts,missingReplicaPrivileges:missing,diagnosticRows:Number(logs.n),journalRows:Number(journal.n),captureInstalled:schema.includes('trading_standby_dirty_keys'),promotionReady:false},{headers:{'Cache-Control':'no-store'}});
+  let baseline=null,pending=null;
+  if(schema.includes('trading_standby_bootstrap')&&schema.includes('trading_standby_dirty_keys')){
+   baseline=await env.DB.prepare('SELECT phase,table_index AS tableIndex FROM trading_standby_bootstrap WHERE authority_epoch=1').first();
+   pending=Number((await env.DB.prepare('SELECT count(*) AS n FROM trading_standby_dirty_keys WHERE authority_epoch=1').first()).n);
+  }
+  return Response.json({ok:true,authority:'d1',epoch:1,pgFenced:true,sourceRows:counts.reduce((a,b)=>a+b,0),sourceCounts:Object.fromEntries(DIRTY_TABLES.map((t,i)=>[t,counts[i]])),targetCounts,missingReplicaPrivileges:missing,diagnosticRows:Number(logs.n),journalRows:Number(journal.n),captureInstalled:schema.includes('trading_standby_dirty_keys'),baseline,pending,reverseTriggers,promotionReady:false},{headers:{'Cache-Control':'no-store'}});
  }catch(e){const code=String(e?.code||'');return Response.json({ok:false,stage,code:/^[0-9A-Z]{5}$/.test(code)?code:'SAFETY_GATE'},{headers:{'Cache-Control':'no-store'}});}
  finally{await client?.end().catch(()=>{});}
 }};

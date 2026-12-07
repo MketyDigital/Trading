@@ -16,6 +16,8 @@ TRADING_STORAGE_AUTHORITY_EPOCH = "1"
 TRADING_D1_HISTORY_RETIREMENT_CAPABLE = "true"
 # Operational diagnostics are not durable business records.
 TRADING_PERSIST_OPERATION_LOGS = "false"
+# Dedicated passive target preparation verified by run 47761634851.
+TRADING_COMPACT_STANDBY_ENABLED = "true"
 PENDING_ORDER_LIFECYCLE_SYNC_ENABLED = "true"
 # Staged resource release: existing cadence and persisted execution controls unchanged.
 PENDING_ORDER_NOOP_FILTER_ENABLED = "true"
