@@ -101,7 +101,7 @@ export class TradeStateNode {
 
   async fetch(request) {
     if (!this.authorized(request)) return json({ error: 'unauthorized' }, 401);
-    if(this.env.TRADING_STORAGE_SWITCH_PAUSED==='true'&&request.method!=='GET')return json({error:'TRADING_STORAGE_SWITCH_PAUSED',retryable:true},503);
+    if(this.env.TRADING_STORAGE_SWITCH_PAUSED==='true'&&this.env.TRADING_STORAGE_SWITCH_FROZEN==='true'&&request.method!=='GET')return json({error:'TRADING_STORAGE_SWITCH_PAUSED',retryable:true},503);
     if (this.env.OWNER_STATE_RETIREMENT_ENABLED !== 'true' && this.env.BROKER_ACTIVITY_HISTORICAL_REPAIR_ENABLED !== 'true'
       && (this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_ENABLED !== 'true' || this.env.BROKER_ACTIVITY_ONLINE_RECONCILIATION_APPLY !== 'true')) return this.handleStateRequest(request);
     // Online repair shares the existing workspace DO with its normal writers.
