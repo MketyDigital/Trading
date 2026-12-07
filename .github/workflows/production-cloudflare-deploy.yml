@@ -188,8 +188,11 @@ jobs:
           const hyperdriveId = value(hyperdrive, 'id');
           if (hyperdriveId !== '23f3d235f6ee4582924d666cf03baa8c') throw new Error('Production Hyperdrive differs from the reviewed restricted candidate');
           requireVar('TRADING_STORAGE_RUNTIME_ENABLED', 'true');
-          requireVar('TRADING_STORAGE_AUTHORITY', 'd1');
-          requireVar('TRADING_STORAGE_AUTHORITY_EPOCH', '1');
+          requireVar('TRADING_STORAGE_SWITCH_PAUSED', 'false');
+          requireVar('TRADING_STORAGE_SWITCH_FROZEN', 'false');
+          const configuredAuthority = value(getSection('[vars]'), 'TRADING_STORAGE_AUTHORITY');
+          const configuredEpoch = Number(value(getSection('[vars]'), 'TRADING_STORAGE_AUTHORITY_EPOCH'));
+          if (!['d1','postgres'].includes(configuredAuthority) || !Number.isSafeInteger(configuredEpoch) || configuredEpoch<1) throw Error('Invalid Trading authority configuration');
           requireVar('LIVE_BROKER_EXECUTION_ENABLED', 'false');
           if (!process.env.CLOUDFLARE_ACCOUNT_ID || !process.env.CLOUDFLARE_API_TOKEN) {
             throw new Error('Cloudflare read-only storage verification credentials are missing');
@@ -217,6 +220,19 @@ jobs:
           }
           const current = await getResource('workers/scripts/' + process.env.TRADING_WORKER_SCRIPT_NAME + '/settings');
           if (!Array.isArray(current?.bindings)) throw new Error('Existing Worker binding inventory unavailable');
+          // Routine deployment cannot perform a handoff, unpause a switch,
+          // or replace a live authority with the repository default.
+          const plain = name => current.bindings.find(b=>b.name===name&&b.type==='plain_text')?.text;
+          if (plain('TRADING_STORAGE_SWITCH_PAUSED') === 'true' || plain('TRADING_STORAGE_SWITCH_FROZEN') === 'true') throw Error('Planned Trading switch in progress; ordinary deployment blocked');
+          const response=await fetch(`https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/d1/database/${d1Id}/query`,{
+            method:'POST',headers:{Authorization:'Bearer '+process.env.CLOUDFLARE_API_TOKEN,'Content-Type':'application/json'},
+            body:JSON.stringify({sql:'SELECT active_authority, authority_epoch, writes_fenced FROM trading_storage_control WHERE singleton_id=1',params:[]}),signal:AbortSignal.timeout(30000)});
+          const body=await response.json();
+          const row=body.result?.[0]?.results?.[0];
+          if(!response.ok||body.success!==true||body.result?.[0]?.success!==true||!row)throw Error('Persisted Trading authority unavailable');
+          if(row.active_authority!==configuredAuthority||Number(row.authority_epoch)!==configuredEpoch||Number(row.writes_fenced)!==(configuredAuthority==='d1'?0:1)
+             ||plain('TRADING_STORAGE_AUTHORITY')!==configuredAuthority||Number(plain('TRADING_STORAGE_AUTHORITY_EPOCH'))!==configuredEpoch)throw Error('Ordinary deploy cannot change or recover Trading authority');
+
           const deployed = current.bindings.filter(b => b.name === 'TRADING_PG' && b.type === 'hyperdrive');
           if (deployed.length !== 1) throw new Error('Existing production Hyperdrive binding missing or ambiguous');
           const currentId = deployed[0].id;
