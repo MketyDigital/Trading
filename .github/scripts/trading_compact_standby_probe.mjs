@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import {randomBytes} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {resolve} from 'node:path';
+import {readTradingQueue,tradingQueueSummary} from './trading_switch_queue_control.mjs';
 const {CLOUDFLARE_ACCOUNT_ID:account,CLOUDFLARE_API_TOKEN:token,GITHUB_RUN_ID:runId}=process.env;
 const d1='4f00d59a-3d90-4146-832d-36230d5648bb',hd='23f3d235f6ee4582924d666cf03baa8c';
 if(!/^[a-f0-9]{32}$/i.test(account||'')||!token||!/^\d+$/.test(runId||''))throw Error('Protected inputs unavailable');
@@ -34,6 +35,7 @@ try{
  if(!proof)throw Error('Probe HTTP '+lastStatus);
  if(proof.ok!==true){report.probe={stage:String(proof.stage||'unknown'),code:String(proof.code||'unknown')};throw Error('Standby proof failed');}
  report={...report,...proof,fileSize:db.file_size,ok:true};
+ try{report.sourceQueue=tradingQueueSummary(await readTradingQueue(api));}catch{report.sourceQueue={verified:false,reason:'QUEUE_PROOF_UNAVAILABLE'};}
 }catch(e){report.stage=stage;report.failure=/^(Cloudflare HTTP \d+|Probe HTTP \d+|[A-Za-z ]{1,80})$/.test(e.message)?e.message:'Probe failed';}
 finally{if(attempted){try{await api('/workers/scripts/'+name,'DELETE');report.cleanup='deleted';}catch{report.cleanup='unconfirmed';}}fs.rmSync(temp,{recursive:true,force:true});console.log('Trading compact standby production proof: '+JSON.stringify(report));}
 if(!report.ok||report.cleanup!=='deleted')process.exitCode=1;
