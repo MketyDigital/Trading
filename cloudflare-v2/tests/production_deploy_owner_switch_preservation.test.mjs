@@ -31,7 +31,14 @@ test('production deploy stops before Cloudflare mutations when Trading storage b
   assert.match(preflight, /value\(d1,\s*["']binding["']\)\s*!==\s*["']DB["']/);
   assert.match(preflight, /\[\[hyperdrive\]\]/);
   assert.match(preflight, /value\(hyperdrive,\s*["']binding["']\)\s*!==\s*["']TRADING_PG["']/);
-  assert.match(preflight, /requireVar\(["']TRADING_STORAGE_AUTHORITY["'],\s*["']d1["']\)/);
+  assert.match(preflight, /\['d1','postgres'\]\.includes\(configuredAuthority\)/);
+  assert.match(preflight, /Number\.isSafeInteger\(configuredEpoch\)/);
+  assert.match(preflight, /row\.active_authority!==configuredAuthority/);
+  assert.match(preflight, /Number\(row\.authority_epoch\)!==configuredEpoch/);
+  assert.match(preflight, /plain\('TRADING_STORAGE_AUTHORITY'\)!==configuredAuthority/);
+  assert.match(preflight, /Number\(plain\('TRADING_STORAGE_AUTHORITY_EPOCH'\)\)!==configuredEpoch/);
+  assert.match(preflight, /Planned Trading switch in progress; ordinary deployment blocked/);
+  assert.match(preflight, /Ordinary deploy cannot change or recover Trading authority/);
   assert.match(preflight, /requireVar\(["']LIVE_BROKER_EXECUTION_ENABLED["'],\s*["']false["']\)/);
   assert.doesNotMatch(preflight, /(?:curl|wrangler)\s+[^\n]*(?:-X\s+(?:POST|PUT|PATCH|DELETE)|\bdeploy\b)/i);
 });
