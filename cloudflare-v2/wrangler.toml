@@ -18,6 +18,8 @@ TRADING_D1_HISTORY_RETIREMENT_CAPABLE = "true"
 TRADING_PERSIST_OPERATION_LOGS = "false"
 # Dedicated passive target preparation verified by run 47761634851.
 TRADING_COMPACT_STANDBY_ENABLED = "true"
+# Planned handoff only. Do not enable on ordinary releases.
+TRADING_STORAGE_SWITCH_PAUSED = "false"
 PENDING_ORDER_LIFECYCLE_SYNC_ENABLED = "true"
 # Staged resource release: existing cadence and persisted execution controls unchanged.
 PENDING_ORDER_NOOP_FILTER_ENABLED = "true"
