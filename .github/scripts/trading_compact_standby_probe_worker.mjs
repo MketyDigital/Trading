@@ -41,7 +41,15 @@ export default {async fetch(req,env){
    env.DB.prepare("SELECT COUNT(*) AS n FROM destination_deliveries WHERE lease_expires_at IS NOT NULL")
   ])).map(r=>r.results);
   const switchPreflight={deliveryStates:Object.fromEntries(operational[0].map(r=>[r.status,Number(r.n)])),bindingPending:Number(operational[1][0].n),activeDeliveryLeases:Number(operational[2][0].n),activeSourceTypes:operational[3],activeExecutionAccountTypes:operational[4],liveExecutionDisabled:Number(operational[5][0]?.enabled)===0,unsettledDeliveryGroups:operational[6],retainedDeliveryLeases:Number(operational[7][0].n),quiescenceVerified:false};
-  return Response.json({ok:true,authority:'d1',epoch:1,pgFenced:true,sourceRows:counts.reduce((a,b)=>a+b,0),sourceCounts:Object.fromEntries(DIRTY_TABLES.map((t,i)=>[t,counts[i]])),targetCounts,missingReplicaPrivileges:missing,diagnosticRows:Number(logs.n),journalRows:Number(journal.n),captureInstalled:schema.includes('trading_standby_dirty_keys'),baseline,pending,reverseTriggers,switchPreflight,promotionReady:false},{headers:{'Cache-Control':'no-store'}});
+  // Aggregate fresh execution evidence only; no signal text, credentials,
+  // account identifiers, replay, broker requests or additional stored logs.
+  const recent=(await env.DB.batch([
+   env.DB.prepare("SELECT processing_status,COUNT(*) AS n FROM trading_events WHERE julianday(received_at)>=julianday('now','-60 minutes') GROUP BY processing_status"),
+   env.DB.prepare("SELECT destination_type,status,COUNT(*) AS n FROM destination_deliveries WHERE julianday(created_at)>=julianday('now','-60 minutes') GROUP BY destination_type,status"),
+   env.DB.prepare("SELECT COUNT(*) AS n FROM position_groups WHERE julianday(created_at)>=julianday('now','-60 minutes')")
+  ])).map(r=>r.results);
+  const recentExecution={windowMinutes:60,events:recent[0],deliveries:recent[1],newGroups:Number(recent[2][0].n)};
+  return Response.json({ok:true,authority:'d1',epoch:1,pgFenced:true,sourceRows:counts.reduce((a,b)=>a+b,0),sourceCounts:Object.fromEntries(DIRTY_TABLES.map((t,i)=>[t,counts[i]])),targetCounts,missingReplicaPrivileges:missing,diagnosticRows:Number(logs.n),journalRows:Number(journal.n),captureInstalled:schema.includes('trading_standby_dirty_keys'),baseline,pending,reverseTriggers,switchPreflight,recentExecution,promotionReady:false},{headers:{'Cache-Control':'no-store'}});
  }catch(e){const code=String(e?.code||'');return Response.json({ok:false,stage,code:/^[0-9A-Z]{5}$/.test(code)?code:'SAFETY_GATE'},{headers:{'Cache-Control':'no-store'}});}
  finally{await client?.end().catch(()=>{});}
 }};
