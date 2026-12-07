@@ -295,7 +295,7 @@ async function deleteLogicalRoute(request, authorization, supabase, persistenceR
   const missing = previousRouteIds.filter((id) => !found.has(id));
   if (missing.length) return json({ ok: false, reason: 'LOGICAL_ROUTE_STALE_EDIT', missingRouteIds: missing }, 409);
 
-  try { if (persistenceRuntime) { for (const id of previousRouteIds) await persistenceRuntime.routes.delete(workspaceId, id); } else { const { error } = await supabase.from('source_destination_routes').delete().eq('workspace_id', workspaceId).eq('source_connection_id', sourceConnectionId).eq('destination_id', destinationId).in('id', previousRouteIds); if (error) throw error; } }
+  try { if (persistenceRuntime?.routes?.reconcileSelection) { const selected = new Set(previousRouteIds); await persistenceRuntime.routes.reconcileSelection(workspaceId, { deleteIds: previousRouteIds, updates: [], inserts: [] }, pairRows.filter(row => selected.has(text(row.id)))); } else if (persistenceRuntime) { for (const id of previousRouteIds) await persistenceRuntime.routes.delete(workspaceId, id); } else { const { error } = await supabase.from('source_destination_routes').delete().eq('workspace_id', workspaceId).eq('source_connection_id', sourceConnectionId).eq('destination_id', destinationId).in('id', previousRouteIds); if (error) throw error; } }
   catch { return json({ ok: false, reason: 'LOGICAL_ROUTE_RECONCILE_FAILED' }, 503); }
 
   return json({ ok: true, workspaceId, deleted: true, routeIds: previousRouteIds });
