@@ -184,6 +184,19 @@ test('real disposable PostgreSQL: authority, JSON/array types, versioned closure
       await replica.query('UPDATE trading_storage.trading_workspace_access SET display_name=$1 WHERE id=$2',['restricted write',workspaceId]);
       await assert.rejects(replica.query("UPDATE trading_storage.authority_control SET writes_fenced=false WHERE singleton_id=1"),e=>e.code==='42501');
       await assert.rejects(replica.query('SELECT * FROM trading_storage.standby_dirty_keys'),e=>e.code==='42501');
+      const reverseProof=await prepareTradingStandbyTarget(db,{expectedDatabase:'trading_ci',prepareReverse:true});
+      assert.equal(reverseProof.reverseQueuePrepared,true);
+      assert.equal(reverseProof.operationLogsDeleted,0);
+      assert.equal(Number((await replica.query('SELECT COUNT(*) n FROM trading_storage.standby_dirty_keys')).rows[0].n),0);
+      await assert.rejects(replica.query("INSERT INTO trading_storage.standby_dirty_keys VALUES(1,'trading_workspace_access',$1,gen_random_uuid())",[workspaceId]),e=>e.code==='42501');
+      await db.query("UPDATE trading_storage.authority_control SET active_authority='postgres',authority_epoch=2,writes_fenced=false WHERE singleton_id=1");
+      await replica.query("UPDATE trading_storage.trading_workspace_access SET display_name='active runtime test' WHERE id=$1",[workspaceId]);
+      assert.equal(Number((await replica.query('SELECT COUNT(*) n FROM trading_storage.standby_dirty_keys WHERE authority_epoch=2')).rows[0].n),1);
+      await assert.rejects(replica.query("INSERT INTO trading_storage.standby_dirty_keys VALUES(3,'trading_workspace_access',$1,gen_random_uuid())",[workspaceId]),e=>e.code==='42501');
+      assert.equal((await replica.query('DELETE FROM trading_storage.standby_dirty_keys WHERE authority_epoch=2')).rowCount,1);
+      await assert.rejects(replica.query("UPDATE trading_storage.authority_control SET writes_fenced=true WHERE singleton_id=1"),e=>e.code==='42501');
+      await db.query("UPDATE trading_storage.authority_control SET active_authority='d1',authority_epoch=3,writes_fenced=true WHERE singleton_id=1");
+
     }finally{await replica.close();}
   }finally{await db.close();}
 });
