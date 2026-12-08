@@ -121,6 +121,7 @@ export function classifyUpdateEvent(interpretation = {}, event = {}) {
 // Recover the distinctive broken portal-save shape only when the owner's
 // template name explicitly says updates only. Never infer from brand/header.
 export function legacyUpdatesOnlyTemplate(template = {}) {
+  template = safeObject(template);
   const layout = safeObject(template.layout);
   if (Object.hasOwn(layout,'deliveryPolicy') || Object.hasOwn(layout,'delivery_policy')) return false;
   return /\b(?:updates?[\s_-]+only|only[\s_-]+updates?)\b/i.test(text(template.template_name ?? template.templateName))
@@ -130,6 +131,7 @@ export function legacyUpdatesOnlyTemplate(template = {}) {
 }
 
 export function updateTemplatePolicy(template = {}) {
+  template = safeObject(template);
   const layout = safeObject(template.layout);
   if (legacyUpdatesOnlyTemplate(template)) return { mode:'updates_only', allowedEvents:[...UPDATE_EVENT_TYPES], prependHeader:true };
   return layout.deliveryPolicy ?? layout.delivery_policy;
