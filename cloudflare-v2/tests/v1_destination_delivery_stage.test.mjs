@@ -229,3 +229,21 @@ test('authoritative delivery routing uses narrow queries without losing template
   assert.equal(rows[0].source_feed_id,'feed-1');
   assert.deepEqual(rows[0].route_filters,{allowedCanonicalSymbols:['XAUUSD']});
 });
+
+test('strict updates reject misclassified entries and clean source branding before sending portal identity', async()=>{
+ const template={...updatesOnlyTemplate,brand_name:'My Brand',footer:'Risk responsibly.',layout:{deliveryPolicy:{mode:'updates_only',allowedEvents:['TP_HIT','SL_HIT','ANALYSIS','DAILY_ROUNDUP','WEEKLY_ROUNDUP','MONTHLY_ROUNDUP'],prependHeader:true}}};
+ const sent=[];
+ const deps={destinationStore:{listRoutedDestinations:async()=>[routedTelegram({template,settings:{formattingMode:'none'}})],recordDestinationOutcome:async()=>{}},decryptCredentials:async()=>JSON.stringify({version:1,kind:'destination',data:{botToken:'synthetic-bot-token'}}),sendTelegram:async(input)=>{sent.push(input);return{ok:true,status:200,messageId:1}}};
+ const run=(text,interpretation={status:'NO_ACTION'})=>runV1DestinationDeliveryStage({workspaceId:'ws-1',sourceId:'src-1',event:{text},interpretation,env:{}},deps);
+ for(const raw of ['BUY XAUUSD NOW','V75(1s) BUY NOW','WEEKLY ROUNDUP\\nBUY XAUUSD NOW'.replace('\\n','\n'),'Join our VIP @other https://example.com','Hello everyone','TP1: 2640'])await run(raw);
+ assert.equal(sent.length,0);
+ await run('Starpips Indices VIP 💯\nTP1 HIT ✅\n+50 pips\n~~~\nStarpips Forex\n@other https://example.com');
+ assert.equal(sent.length,1);assert.equal(sent[0].text,'FROM VIP\n\nMy Brand\n\nTP1 HIT ✅\n+50 pips\n\nRisk responsibly.');
+ for(const raw of ['SL HIT ❌','Market analysis: resistance is holding','Daily roundup\n2 wins','Weekly roundup\n3 wins','Monthly roundup\n4 wins'])await run(raw);
+ assert.equal(sent.length,6);
+ assert.ok(sent.every(x=>x.text.startsWith('FROM VIP\n\nMy Brand')));
+ const failed=await runV1DestinationDeliveryStage({workspaceId:'ws-1',sourceId:'src-1',event:{text:'TP1 HIT'},interpretation:{status:'NO_ACTION'},env:{}},{...deps,formatTelegram:()=>{throw Error('format failed')}});
+ assert.equal(failed.failed,1);assert.equal(sent.length,6);
+ const missing=await runV1DestinationDeliveryStage({workspaceId:'ws-1',sourceId:'src-1',event:{text:'BUY XAUUSD NOW'},interpretation:{status:'READY',intent:{side:'BUY'}},env:{}},{...deps,destinationStore:{listRoutedDestinations:async()=>[routedTelegram({template_id:'missing',template:null})]}});
+ assert.equal(missing.succeeded,0);assert.equal(sent.length,6);
+});

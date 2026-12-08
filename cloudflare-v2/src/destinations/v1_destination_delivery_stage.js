@@ -2,7 +2,7 @@ import { decryptSecret } from '../security/secret_box.js';
 import { providerFeedIdFromEvent } from '../sources/source_feed_store.js';
 import { selectAuthorizedRoutesForFeed } from '../routes/logical_route_scope.js';
 import { formatTelegramDestinationMessage } from './formatting.js';
-import { evaluateRouteFilters } from './route_filters.js';
+import { evaluateRouteFilters, isUpdatesOnlyTemplate } from './route_filters.js';
 import { renderTelegramDestination, renderTelegramRawPreservingDestination } from './telegram_presentation.js';
 import { sendTelegramDestination } from './telegram_destination.js';
 
@@ -429,7 +429,7 @@ async function formatTelegramForDelivery({ destination, event, interpretation },
   const requestedMode = text(settings.formattingMode ?? settings.formatting_mode).toLowerCase();
   const templateLayout = safeObject(template.layout);
   const deliveryPolicy = safeObject(templateLayout.deliveryPolicy ?? templateLayout.delivery_policy);
-  const updatesOnly = text(deliveryPolicy.mode ?? deliveryPolicy.type).toLowerCase() === 'updates_only';
+  const updatesOnly = isUpdatesOnlyTemplate(template);
   // Update-only templates own their deterministic notification presentation;
   // a destination-level "forward as-is" override must not remove their heading.
   const mode = updatesOnly
@@ -471,7 +471,7 @@ async function formatTelegramForDelivery({ destination, event, interpretation },
   }
 
   if (mode !== 'ai_then_fallback') {
-    const formatted = deps.formatTelegram({ mode, rawText: event?.text ?? '', interpretation }, template);
+    const formatted = deps.formatTelegram({ mode, rawText: event?.text ?? '', interpretation, event }, template);
     if ((mode === 'none' || mode === 'verbatim') && formatted?.ok) {
       return { ...formatted, entities: telegramEntities(event) };
     }
@@ -540,6 +540,7 @@ async function deliverTelegram({ destination, event, interpretation, env }, deps
   try {
     formatted = await formatTelegramForDelivery({ destination, event, interpretation }, deps);
   } catch {
+    if (isUpdatesOnlyTemplate(destination.template)) return publicOutcome(destination, 'FAILED', { errorCode: 'DESTINATION_UPDATE_FORMAT_FAILED' });
     formatted = cleanRawFallback(event, safeObject(destination.template), deps);
     formatted.ok = Boolean(text(formatted.text));
     formatted.fallbackReason = 'DESTINATION_FORMAT_EXCEPTION';

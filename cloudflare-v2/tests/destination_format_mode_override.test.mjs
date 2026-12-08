@@ -106,3 +106,14 @@ test('clean_ai_fallback sends an edited source post standalone when the destinat
   assert.equal(sends, 1);
   assert.equal(edits, 0);
 });
+
+test('production wrapper restores explicitly named legacy updates-only portal templates and never sends entries',async()=>{
+ const dest={id:'dest-1',workspace_id:'ws-1',destination_type:'telegram',destination_ref:'-1001',is_active:true,credential_ciphertext:'cipher',settings:{formattingMode:'none'},template_id:'template-1',template:{template_name:'VIP updates only',formatting_mode:'clean',parse_mode:'HTML',layout:{aiInstructions:null},brand_name:'New Brand',header:'FROM VIP'}};
+ const sent=[];
+ const deps={destinationStore:destinationStore(dest),decryptCredentials:async()=>JSON.stringify({version:1,kind:'destination',data:{botToken:'token'}}),sendTelegram:async input=>{sent.push(input);return{ok:true,status:200,messageId:7}}};
+ const run=(text,interpretation)=>runV1DestinationDeliveryAcceptanceStage({workspaceId:'ws-1',sourceId:'source-1',event:{text},interpretation,env:{}},deps);
+ await run('V75(1s) BUY NOW',{status:'READY',intent:{side:'BUY'}});assert.equal(sent.length,0);
+ await run('Starpips Forex\nTP1 HIT ✅\n@source t.me/source',{status:'NEEDS_REVIEW'});assert.equal(sent.length,1);
+ assert.equal(sent[0].text,'FROM VIP\n\nNew Brand\n\nTP1 HIT ✅');
+ await run('Monthly roundup\n5 wins, 1 loss',{status:'NEEDS_REVIEW'});assert.equal(sent.length,2);
+});
