@@ -20,7 +20,7 @@ const ROUTE_SELECT = [
 const DESTINATION_TYPES = new Set(['telegram', 'broker_account', 'internal_webhook', 'audit_only']);
 const FORMAT_MODES = new Set(['none', 'clean', 'template', 'ai_then_fallback', 'clean_ai_fallback']);
 const PARSE_MODES = new Set(['HTML', 'Markdown', 'MarkdownV2', 'plain']);
-const UPDATE_TEMPLATE_EVENTS = new Set(['TP_HIT', 'SL_HIT', 'WEEKLY_ROUNDUP']);
+const UPDATE_TEMPLATE_EVENTS = new Set(['TP_HIT', 'SL_HIT', 'ANALYSIS', 'DAILY_ROUNDUP', 'WEEKLY_ROUNDUP', 'MONTHLY_ROUNDUP']);
 
 function json(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
