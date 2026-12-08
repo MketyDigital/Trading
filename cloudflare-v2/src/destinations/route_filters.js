@@ -73,7 +73,7 @@ export function classifyUpdateEvent(interpretation = {}, event = {}) {
   // A route configured to receive notifications must never accept an event
   // that carries a trade intent, needs review, or is in a trade-action state,
   // even when accompanying metadata/text mentions a TP/SL hit.
-  if (hasTradeIntent || status === 'NEEDS_REVIEW') return null;
+  if (hasTradeIntent) return null;
   if (hasNewTradeInstruction(event.text ?? event.raw_text ?? event.rawText)) return null;
   const tradeActionStatuses = new Set([
     'READY', 'FAST_ENTRY', 'SIGNAL_COMPLETION', 'ENTRY_UPDATE', 'SL_UPDATE',
@@ -83,18 +83,18 @@ export function classifyUpdateEvent(interpretation = {}, event = {}) {
   ]);
   if (tradeActionStatuses.has(status)) return null;
 
-  if (['TP_HIT', 'TAKE_PROFIT_HIT', 'TARGET_HIT'].includes(managementType)
+  if (status !== 'NEEDS_REVIEW' && (['TP_HIT', 'TAKE_PROFIT_HIT', 'TARGET_HIT'].includes(managementType)
     || (status === 'MANAGEMENT' && ['TAKE_PROFIT', 'TP'].includes(brokerFillKind))
     || ['TAKE_PROFIT', 'TP', 'PARTIAL_TAKE_PROFIT', 'PARTIAL_TP'].includes(brokerActivityKind)
-    || (status === 'MANAGEMENT' && payloadKind === 'BROKER_TP_FILL')) return 'TP_HIT';
+    || (status === 'MANAGEMENT' && payloadKind === 'BROKER_TP_FILL'))) return 'TP_HIT';
 
-  if (['SL_HIT', 'STOP_LOSS_HIT'].includes(managementType)
+  if (status !== 'NEEDS_REVIEW' && (['SL_HIT', 'STOP_LOSS_HIT'].includes(managementType)
     || ['STOP_LOSS', 'SL', 'PARTIAL_STOP_LOSS', 'PARTIAL_SL'].includes(brokerActivityKind)
-    || ['STOP_LOSS_HIT', 'SL_HIT'].includes(payloadKind)) return 'SL_HIT';
+    || ['STOP_LOSS_HIT', 'SL_HIT'].includes(payloadKind))) return 'SL_HIT';
 
   // MANAGEMENT is the only canonical status that can qualify as a TP/SL
   // notification, and only via the explicit lifecycle fields checked above.
-  if (status === 'MANAGEMENT') return null;
+  if (status === 'MANAGEMENT' && !['CLOSE','CLOSE_ALL','CLOSE_PARTIAL','TARGET_HIT','TP_HIT','SL_HIT'].includes(managementType)) return null;
 
   const rawText = text(event.text ?? event.raw_text ?? event.rawText);
   // Block even misinterpreted entries and mixed promotional trade calls.
@@ -102,6 +102,10 @@ export function classifyUpdateEvent(interpretation = {}, event = {}) {
   const lines = rawText.split(/\r?\n/).map(s => s.trim());
   if (lines.some(s => /^\s*(?:[✅🎯🔥💰✔️🏆]+\s*)?(?:TP\s*\d*|take\s*profit\s*\d*|target\s*\d*)\s*(?:[:\-–]?\s*\d+(?:\.\d+)?\s*)?(?:hit|reached|achieved|secured|done|✅|✔️)/iu.test(s))) return 'TP_HIT';
   if (lines.some(s => /^\s*(?:[❌🛑🔴]+\s*)?(?:SL|stop\s*loss)\s*(?:[:\-–]?\s*\d+(?:\.\d+)?\s*)?(?:hit|triggered|reached|❌|🛑)/iu.test(s))) return 'SL_HIT';
+  if (status === 'MANAGEMENT') return null;
+  // A provider outage often leaves genuine non-trade content in NEEDS_REVIEW.
+  // Require clear substantive evidence before allowing a text-only recap/analysis.
+  if (status === 'NEEDS_REVIEW' && !/\b(?:pips?|points?|wins?|losses?|profits?|support|resistance|trend|bullish|bearish|momentum|breakout|liquidity|volatility|closed)\b/i.test(rawText)) return null;
   for (const line of lines) {
     const heading = line.replace(/^[^\p{L}\p{N}]+/u, '').trim();
     const roundup = heading.match(/^(daily|weekly|monthly|end of (?:the )?(?:day|week|month))\s+(?:trading\s+|performance\s+)?(?:round[ -]?up|recap|summary|results|review)\b/i);
