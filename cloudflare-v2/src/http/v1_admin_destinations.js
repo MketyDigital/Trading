@@ -1,3 +1,4 @@
+import { legacyUpdatesOnlyTemplate, updateTemplatePolicy, isUpdatesOnlyTemplate } from '../destinations/route_filters.js';
 import { hasTradingPermission } from '../security/trading_permissions.js';
 import { encryptSecret } from '../security/secret_box.js';
 
@@ -77,19 +78,21 @@ function publicDestination(row = {}) {
 }
 
 function publicTemplate(row = {}) {
+  const recovered = legacyUpdatesOnlyTemplate(row);
   return {
     id: row.id,
     workspaceId: row.workspace_id ?? row.workspaceId,
     templateName: row.template_name ?? row.templateName,
-    formattingMode: row.formatting_mode ?? row.formattingMode,
-    parseMode: row.parse_mode ?? row.parseMode,
+    formattingMode: recovered ? 'clean' : row.formatting_mode ?? row.formattingMode,
+    parseMode: recovered ? 'plain' : row.parse_mode ?? row.parseMode,
     brandName: row.brand_name ?? row.brandName ?? null,
     header: row.header ?? null,
     footer: row.footer ?? null,
     disclaimer: row.disclaimer ?? null,
     emojiStyle: row.emoji_style ?? row.emojiStyle ?? null,
     cleanupRules: safeObject(row.cleanup_rules ?? row.cleanupRules),
-    layout: safeObject(row.layout),
+    layout: recovered ? { ...safeObject(row.layout), deliveryPolicy: updateTemplatePolicy(row) } : safeObject(row.layout),
+    ...(recovered ? { recoveredUpdatesOnlyPolicy: true } : {}),
     isDefault: Boolean(row.is_default ?? row.isDefault),
     createdAt: row.created_at ?? row.createdAt ?? null,
     updatedAt: row.updated_at ?? row.updatedAt ?? null,
@@ -202,9 +205,7 @@ function parseTemplateInput(body = {}) {
 }
 
 function templateIsUpdatesOnly(template = {}) {
-  const layout = safeObject(template.layout);
-  const policy = safeObject(layout.deliveryPolicy ?? layout.delivery_policy);
-  return (text(policy.mode ?? policy.type) || '').toLowerCase() === 'updates_only';
+  return isUpdatesOnlyTemplate(template);
 }
 
 function normalizeCanonicalSymbolList(value) {
