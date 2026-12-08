@@ -33,7 +33,7 @@ function normalizedList(value) {
   return { ok: true, values };
 }
 
-const UPDATE_EVENT_TYPES = new Set(['TP_HIT', 'SL_HIT', 'WEEKLY_ROUNDUP']);
+export const UPDATE_EVENT_TYPES = new Set(['TP_HIT', 'SL_HIT', 'ANALYSIS', 'DAILY_ROUNDUP', 'WEEKLY_ROUNDUP', 'MONTHLY_ROUNDUP']);
 
 function normalizedKind(value) {
   return text(value).toUpperCase().replace(/[\s-]+/g, '_');
@@ -43,6 +43,17 @@ function normalizedKind(value) {
  * Resolve only well-sourced broker lifecycle confirmations or unmistakable
  * weekly roundup posts. Unknown commentary is not treated as a notification.
  */
+export function hasNewTradeInstruction(value) {
+  const raw = text(value);
+  return raw.split(/\r?\n/).some(line => {
+    const s = line.replace(/^[^\p{L}\p{N}]+/u, '').trim();
+    return /^(?:new\s+)?(?:buy|sell|long|short)\b(?!\s+(?:was|has|had|closed|hit|position\s+(?:closed|hit))\b)/i.test(s)
+      || /^(?:[A-Z]{3,10}(?:\s*\(1s\))?|V\d{2,3}(?:\s*\(1s\))?|Volatility\s+\d+(?:\s*\(1s\))?)\s+(?:buy|sell|long|short)\b/i.test(s)
+      || /^(?:entry|entry\s+(?:price|zone|range)|buy\s+limit|sell\s+limit|buy\s+stop|sell\s+stop)\s*[:\-–]?\s*\d/i.test(s)
+      || /\b(?:buy|sell)\s+(?:now|at market|limit|stop)\b/i.test(s);
+  });
+}
+
 export function classifyUpdateEvent(interpretation = {}, event = {}) {
   interpretation = safeObject(interpretation);
   event = safeObject(event);
@@ -63,6 +74,7 @@ export function classifyUpdateEvent(interpretation = {}, event = {}) {
   // that carries a trade intent, needs review, or is in a trade-action state,
   // even when accompanying metadata/text mentions a TP/SL hit.
   if (hasTradeIntent || status === 'NEEDS_REVIEW') return null;
+  if (hasNewTradeInstruction(event.text ?? event.raw_text ?? event.rawText)) return null;
   const tradeActionStatuses = new Set([
     'READY', 'FAST_ENTRY', 'SIGNAL_COMPLETION', 'ENTRY_UPDATE', 'SL_UPDATE',
     'TP_UPDATE', 'ADD_POSITION', 'REDUCE_POSITION', 'MOVE_SL_TO_BE', 'MOVE_SL',
@@ -84,24 +96,33 @@ export function classifyUpdateEvent(interpretation = {}, event = {}) {
   // notification, and only via the explicit lifecycle fields checked above.
   if (status === 'MANAGEMENT') return null;
 
-  const explicitKind = normalizedKind(
-    payload.kind
-    ?? metadata.deliveryCategory
-    ?? metadata.delivery_category
-    ?? metadata.routeCategory
-    ?? metadata.route_category
-    ?? metadata.eventType
-    ?? metadata.event_type,
-  );
-  if (['WEEKLY_ROUNDUP', 'WEEKLY_RECAP', 'WEEKLY_SUMMARY'].includes(explicitKind)) return 'WEEKLY_ROUNDUP';
-
   const rawText = text(event.text ?? event.raw_text ?? event.rawText);
-  const hasWeeklyHeading = /(?:^|\n)\s*(?:📊|🗓️|📰)?\s*(?:starpips\s+)?weekly\s+(?:round[ -]?up|recap|summary)\b/i.test(rawText);
-  return hasWeeklyHeading ? 'WEEKLY_ROUNDUP' : null;
+  // Block even misinterpreted entries and mixed promotional trade calls.
+  if (hasNewTradeInstruction(rawText)) return null;
+  const lines = rawText.split(/\r?\n/).map(s => s.trim());
+  if (lines.some(s => /^\s*(?:[✅🎯🔥💰✔️🏆]+\s*)?(?:TP\s*\d*|take\s*profit\s*\d*|target\s*\d*)\s*(?:[:\-–]?\s*\d+(?:\.\d+)?\s*)?(?:hit|reached|achieved|secured|done|✅|✔️)/iu.test(s))) return 'TP_HIT';
+  if (lines.some(s => /^\s*(?:[❌🛑🔴]+\s*)?(?:SL|stop\s*loss)\s*(?:[:\-–]?\s*\d+(?:\.\d+)?\s*)?(?:hit|triggered|reached|❌|🛑)/iu.test(s))) return 'SL_HIT';
+  for (const line of lines) {
+    const heading = line.replace(/^[^\p{L}\p{N}]+/u, '').trim();
+    const roundup = heading.match(/^(daily|weekly|monthly|end of (?:the )?(?:day|week|month))\s+(?:trading\s+|performance\s+)?(?:round[ -]?up|recap|summary|results|review)\b/i);
+    if (roundup) {
+      const period = roundup[1].toLowerCase();
+      return period.includes('month') ? 'MONTHLY_ROUNDUP' : period.includes('week') ? 'WEEKLY_ROUNDUP' : 'DAILY_ROUNDUP';
+    }
+    if (/^(?:(?:market|technical|fundamental|chart|price action|daily|weekly)\s+)?analysis\b/i.test(heading) && rawText.length > heading.split(':')[0].length + 3) return 'ANALYSIS';
+  }
+  return null;
+}
+
+export function isUpdatesOnlyTemplate(template = {}) {
+  const layout = safeObject(template.layout);
+  const policy = safeObject(layout.deliveryPolicy ?? layout.delivery_policy);
+  return normalizedKind(policy.mode ?? policy.type) === 'UPDATES_ONLY';
 }
 
 function updateOnlyDecision(destination, interpretation, event) {
   const template = safeObject(destination?.template);
+  if (destinationType(destination) === 'telegram' && text(destination.template_id ?? destination.templateId) && !destination?.template) return { allowed: false, reason: 'ROUTE_ASSIGNED_TEMPLATE_UNAVAILABLE' };
   const layout = safeObject(template.layout);
   const hasPolicy = Object.prototype.hasOwnProperty.call(layout, 'deliveryPolicy')
     || Object.prototype.hasOwnProperty.call(layout, 'delivery_policy');
