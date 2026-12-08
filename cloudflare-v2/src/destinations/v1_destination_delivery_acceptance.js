@@ -10,6 +10,8 @@ function safeObject(value) {
 }
 
 function withDestinationFormattingMode(row = {}) {
+  // An assigned but unresolved template must remain unresolved: never turn it into raw forwarding.
+  if (text(row.template_id ?? row.templateId) && !row.template) return row;
   const settings = safeObject(row.settings);
   const requested = text(settings.formattingMode ?? settings.formatting_mode).toLowerCase();
   if (READY_MADE_FORMAT_MODES.has(requested)) {
