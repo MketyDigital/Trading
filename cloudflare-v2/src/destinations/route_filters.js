@@ -118,9 +118,25 @@ export function classifyUpdateEvent(interpretation = {}, event = {}) {
   return null;
 }
 
-export function isUpdatesOnlyTemplate(template = {}) {
+// Recover the distinctive broken portal-save shape only when the owner's
+// template name explicitly says updates only. Never infer from brand/header.
+export function legacyUpdatesOnlyTemplate(template = {}) {
   const layout = safeObject(template.layout);
-  const policy = safeObject(layout.deliveryPolicy ?? layout.delivery_policy);
+  if (Object.hasOwn(layout,'deliveryPolicy') || Object.hasOwn(layout,'delivery_policy')) return false;
+  return /\b(?:updates?[\s_-]+only|only[\s_-]+updates?)\b/i.test(text(template.template_name ?? template.templateName))
+    && text(template.formatting_mode ?? template.formattingMode).toLowerCase() === 'clean'
+    && text(template.parse_mode ?? template.parseMode).toUpperCase() === 'HTML'
+    && Object.hasOwn(layout,'aiInstructions');
+}
+
+export function updateTemplatePolicy(template = {}) {
+  const layout = safeObject(template.layout);
+  if (legacyUpdatesOnlyTemplate(template)) return { mode:'updates_only', allowedEvents:[...UPDATE_EVENT_TYPES], prependHeader:true };
+  return layout.deliveryPolicy ?? layout.delivery_policy;
+}
+
+export function isUpdatesOnlyTemplate(template = {}) {
+  const policy = safeObject(updateTemplatePolicy(template));
   return normalizedKind(policy.mode ?? policy.type) === 'UPDATES_ONLY';
 }
 
@@ -129,9 +145,10 @@ function updateOnlyDecision(destination, interpretation, event) {
   if (destinationType(destination) === 'telegram' && text(destination.template_id ?? destination.templateId) && !destination?.template) return { allowed: false, reason: 'ROUTE_ASSIGNED_TEMPLATE_UNAVAILABLE' };
   const layout = safeObject(template.layout);
   const hasPolicy = Object.prototype.hasOwnProperty.call(layout, 'deliveryPolicy')
-    || Object.prototype.hasOwnProperty.call(layout, 'delivery_policy');
+    || Object.prototype.hasOwnProperty.call(layout, 'delivery_policy')
+    || (destinationType(destination) === 'telegram' && legacyUpdatesOnlyTemplate(template));
   if (!hasPolicy) return null;
-  const rawPolicy = layout.deliveryPolicy ?? layout.delivery_policy;
+  const rawPolicy = updateTemplatePolicy(template);
   if (!rawPolicy || typeof rawPolicy !== 'object' || Array.isArray(rawPolicy)) {
     return { allowed: false, reason: 'ROUTE_UPDATE_TEMPLATE_INVALID' };
   }
