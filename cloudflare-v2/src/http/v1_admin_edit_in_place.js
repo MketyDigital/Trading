@@ -364,8 +364,8 @@ async function updateTemplate(request, authorization, supabase, id, persistenceR
     // Partial editor saves must not erase a strict delivery policy.
     const oldLayout = safeObject(current.layout);
     const oldPolicy = oldLayout.deliveryPolicy ?? oldLayout.delivery_policy;
-    patch.layout = { ...oldLayout, ...incoming };
-    if (oldPolicy && !hasOwn(incoming,'deliveryPolicy') && !hasOwn(incoming,'delivery_policy')) patch.layout.deliveryPolicy = oldPolicy;
+    patch.layout = incoming;
+    if (text(oldPolicy?.mode ?? oldPolicy?.type)?.toLowerCase() === 'updates_only' && !hasOwn(incoming,'deliveryPolicy') && !hasOwn(incoming,'delivery_policy')) patch.layout = { ...incoming, deliveryPolicy: oldPolicy };
     if (hasOwn(incoming,'delivery_policy') && !hasOwn(incoming,'deliveryPolicy')) {
       patch.layout.deliveryPolicy = incoming.delivery_policy;
       delete patch.layout.delivery_policy;
