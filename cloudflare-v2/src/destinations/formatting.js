@@ -1,4 +1,4 @@
-import { classifyUpdateEvent, isUpdatesOnlyTemplate, hasNewTradeInstruction } from './route_filters.js';
+import { classifyUpdateEvent, isUpdatesOnlyTemplate, hasNewTradeInstruction, updateTemplatePolicy } from './route_filters.js';
 
 function asText(value) {
   return value == null ? '' : String(value);
@@ -132,7 +132,7 @@ export function formatStrictUpdate(input = {}, template = {}) {
     if (meaningful) result.push(line);
   }
   if (!result.length) return {ok:false,reason:'DESTINATION_FORMAT_EMPTY_AFTER_CLEANUP'};
-  const policy = template.layout?.deliveryPolicy ?? template.layout?.delivery_policy ?? {};
+  const policy = updateTemplatePolicy(template) ?? {};
   const heading = policy.prependHeader === false ? '' : asText(template.header).trim() || 'FROM VIP';
   const brand = asText(template.brandName ?? template.brand_name).trim();
   const footer = asText(template.footer).trim();
