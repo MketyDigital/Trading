@@ -359,7 +359,27 @@ async function updateTemplate(request, authorization, supabase, id, persistenceR
   const parseMode = patch.parse_mode ?? current.parse_mode;
   if (!['HTML', 'Markdown', 'MarkdownV2', 'plain'].includes(parseMode)) return json({ ok: false, reason: 'PARSE_MODE_UNSUPPORTED' }, 400);
   if (hasOwn(body, 'cleanupRules') || hasOwn(body, 'cleanup_rules')) patch.cleanup_rules = safeObject(body.cleanupRules ?? body.cleanup_rules);
-  if (hasOwn(body, 'layout')) patch.layout = safeObject(body.layout);
+  if (hasOwn(body, 'layout')) {
+    const incoming = safeObject(body.layout);
+    // Partial editor saves must not erase a strict delivery policy.
+    const oldLayout = safeObject(current.layout);
+    const oldPolicy = oldLayout.deliveryPolicy ?? oldLayout.delivery_policy;
+    patch.layout = { ...oldLayout, ...incoming };
+    if (oldPolicy && !hasOwn(incoming,'deliveryPolicy') && !hasOwn(incoming,'delivery_policy')) patch.layout.deliveryPolicy = oldPolicy;
+    if (hasOwn(incoming,'delivery_policy') && !hasOwn(incoming,'deliveryPolicy')) {
+      patch.layout.deliveryPolicy = incoming.delivery_policy;
+      delete patch.layout.delivery_policy;
+    }
+  }
+  const effectiveLayout = patch.layout ?? current.layout ?? {};
+  const policy = effectiveLayout.deliveryPolicy ?? effectiveLayout.delivery_policy;
+  if (policy !== undefined && policy !== null) {
+    const allowed = new Set(['TP_HIT','SL_HIT','ANALYSIS','DAILY_ROUNDUP','WEEKLY_ROUNDUP','MONTHLY_ROUNDUP']);
+    const events = policy.allowedEvents ?? policy.allowed_events;
+    if (typeof policy !== 'object' || Array.isArray(policy) || text(policy.mode ?? policy.type).toLowerCase() !== 'updates_only' || !Array.isArray(events) || !events.length || events.some(x=>!allowed.has(text(x).toUpperCase()))) return json({ok:false,reason:'TEMPLATE_DELIVERY_POLICY_INVALID'},400);
+    patch.formatting_mode = 'clean';
+    patch.parse_mode = 'plain';
+  }
   if (hasOwn(body, 'isDefault') || hasOwn(body, 'is_default')) patch.is_default = Boolean(body.isDefault ?? body.is_default);
   let data;
   if (persistenceRuntime) {
