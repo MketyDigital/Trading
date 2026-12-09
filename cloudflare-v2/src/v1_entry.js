@@ -114,6 +114,14 @@ function withPublicBrandingBootstrap(html) {
   return String(html).replace('</body>', `${script}</body>`);
 }
 
+function withMketyPublicPresentation(html) {
+  const copy = '<div class="mkety-public-copy"><p class="muted small">Trading automation</p><h2>Connect your signals and automate your trading.</h2><p>Bring your signal sources, trading accounts and execution rules together in one workspace. Configure how signals are processed, where they are sent and how trades are managed.</p><h3>Connect your trading tools</h3><p>Link supported Telegram and TradingView sources, MetaTrader 5 and cTrader connections, and webhook destinations.</p><h3>Trade on your terms</h3><p>Set routing rules, execution permissions and risk controls. Monitor signals and trading activity from your workspace.</p><p class="muted small">Trading automation does not guarantee profits or prevent losses.</p><p>For subscription options and access, <a href="https://mkety.com/contact">contact Mkety</a>.</p></div>';
+  return String(html)
+    .replace('</style>', '.mkety-public-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:32px;align-items:start}.mkety-public-layout>*{min-width:0}.mkety-public-copy h2{font-size:clamp(25px,3vw,36px);line-height:1.15;margin:8px 0 16px}.mkety-public-copy h3{margin-bottom:4px}.mkety-public-copy p{line-height:1.55;margin-top:6px}.mkety-public-copy a{color:inherit}@media(max-width:820px){.mkety-public-layout{grid-template-columns:1fr;gap:18px}}</style>')
+    .replace('<section id="authCard" class="card">', '<section id="authCard" class="card"><div class="mkety-public-layout">'+copy+'<div>')
+    .replace('<div id="authMessage"></div></section>', '<div id="authMessage"></div></div></div></section>');
+}
+
 function normalizeEnterprisePortalHtml(html) {
   return String(html).replace('placeholder="gpt-5-mini"', 'placeholder="Enter the current provider model ID"');
 }
@@ -277,7 +285,8 @@ export function createTradingV1Entrypoint({
       }
       if (url.pathname === '/' || url.pathname === '') {
         const branding = usePersistenceRuntime ? null : await resolveInitialBranding(request, env, publicBrandingHandler);
-        const portal = normalizeEnterprisePortalHtml(withUserAcceptanceControls(withRoutingAiCompletion(withEnterpriseConnectionEnhancements(normalizeEnterprisePortalHtml(renderEnterpriseTradingPortal(env))))));
+        let portal = normalizeEnterprisePortalHtml(withUserAcceptanceControls(withRoutingAiCompletion(withEnterpriseConnectionEnhancements(normalizeEnterprisePortalHtml(renderEnterpriseTradingPortal(env))))));
+        if (url.hostname.toLowerCase() === 'trade.mkety.com') portal = withMketyPublicPresentation(portal);
         if (usePersistenceRuntime) {
           return initialPortalResponse(request, env, ctx, {
             portal,
