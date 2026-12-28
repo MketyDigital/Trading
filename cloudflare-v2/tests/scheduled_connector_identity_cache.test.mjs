@@ -30,3 +30,30 @@ test('cache instances cannot leak identity evidence across invocations',async()=
  const a=createScheduledConnectorIdentityCache({clock:()=>100,load}),b=createScheduledConnectorIdentityCache({clock:()=>100,load});
  assert.equal(await a(account),1);assert.equal(await b(account),2);
 });
+
+
+test('real MT5 read adapters reuse the scheduled probe but check every returned snapshot, and ordinary preflight stays fresh',async()=>{
+ const {createProductionExecutionDependencies}=await import('../src/execution/production_execution_deps_unified.js');
+ const bound={...account,platform:'mt5',provider_mode:'mt5_connector',provider_config:{status:'connected'}};
+ let probes=0,reads=0,decryptions=0,mismatch=false;
+ const deps=createProductionExecutionDependencies({workspaceId:'w',env:{TRADING_MASTER_KEY:'test-only'},supabase:{from(){assert.fail('unexpected persistence read');}},scheduledObservations:true},{
+  decryptCredentialsFn:async()=>{decryptions++;return {gatewayUrl:'https://connector.example.test',controlSecret:'test-only'};},
+  fetchFn:async(url,options)=>{
+   if(options.method==='GET'){
+    probes++;return Response.json({ok:true,online:true,accountRowId:'a',identity:{accountNumber:'123',serverName:'Demo',isLive:false}});
+   }
+   reads++;const body=JSON.parse(options.body);
+   return Response.json({ok:true,accountRowId:'a',snapshot:{status:'PENDING',accountId:mismatch?'wrong':'123',serverName:'Demo',environment:'demo',isLive:false,...(body.positionId?{positionId:body.positionId}:{brokerOrderId:body.brokerOrderId})}});
+  },
+ });
+ const common={workspaceId:'w',account:bound,scheduledObservation:true};
+ assert.equal((await deps.readPendingOrderLifecycleStatus({...common,brokerOrderId:'100'})).brokerOrderId,'100');
+ assert.equal((await deps.readBrokerPositionCloseStatus({...common,brokerPositionId:'200'})).positionId,'200');
+ assert.equal((await deps.readBrokerPositionStatus({...common,brokerPositionId:'200'})).positionId,'200');
+ assert.equal(probes,1);assert.equal(decryptions,1);assert.equal(reads,3);
+ mismatch=true;
+ assert.equal((await deps.readBrokerPositionStatus({...common,brokerPositionId:'200'})).status,'UNRESOLVED');
+ mismatch=false;
+ await deps.readBrokerPositionCloseStatus({...common,scheduledObservation:false,brokerPositionId:'200'});
+ assert.equal(probes,2);assert.equal(decryptions,2);assert.equal(reads,5);
+});
