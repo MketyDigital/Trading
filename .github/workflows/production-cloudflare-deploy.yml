@@ -292,21 +292,9 @@ jobs:
           ensure_dns AAAA "$TRADING_SAAS_FALLBACK_ORIGIN" "100::"
           ensure_dns CNAME "$TRADING_CUSTOM_HOSTNAME_CNAME_TARGET" "$TRADING_SAAS_FALLBACK_ORIGIN"
 
-          fallback_payload="$(node -e "process.stdout.write(JSON.stringify({origin:process.env.TRADING_SAAS_FALLBACK_ORIGIN}))")"
-          curl -fsS "${auth[@]}" -X PUT "$api/zones/$zone_id/custom_hostnames/fallback_origin" --data "$fallback_payload" >/dev/null
-
-          fallback_status=""
-          for attempt in $(seq 1 15); do
-            response="$(curl -fsS "${auth[@]}" "$api/zones/$zone_id/custom_hostnames/fallback_origin")"
-            fallback_status="$(CF_RESPONSE="$response" node -e "const b=JSON.parse(process.env.CF_RESPONSE);process.stdout.write(String(b.result?.status||''))")"
-            [ "$fallback_status" = "active" ] && break
-            sleep 2
-          done
-          if [ "$fallback_status" != "active" ]; then
-            echo "Cloudflare for SaaS fallback origin did not become active (status=$fallback_status). Ensure token has Zone Read, DNS Edit, SSL and Certificates Edit, and Workers Routes Edit permissions." >&2
-            exit 1
-          fi
-          echo "Cloudflare for SaaS fallback is active."
+          # Normal code releases must not rewrite a shared, already-provisioned
+          # SaaS fallback. Verify exact hostname and activation read-only.
+          CLOUDFLARE_ZONE_ID="$zone_id" node ../.github/scripts/trading_saas_fallback_check.mjs
 
       - name: Build temporary production Wrangler config with dual-gate broker safety
         shell: bash
