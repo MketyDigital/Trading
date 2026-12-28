@@ -255,6 +255,8 @@ jobs:
 
       - name: Configure Cloudflare for SaaS white-label foundation
         shell: bash
+        env:
+          CLOUDFLARE_SAAS_ALTERNATE_TOKEN: ${{ secrets.CLOUDFLARE_VPC_TOKEN }}
         run: |
           set -euo pipefail
           api="https://api.cloudflare.com/client/v4"
