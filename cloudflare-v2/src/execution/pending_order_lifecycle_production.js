@@ -38,7 +38,7 @@ export function createProductionPendingOrderLifecycleRuntime({
       loadCandidates: async () => rows,
       loadAccount: async (workspaceId, accountId) => {
         if (!dependencyByWorkspace.has(workspaceId)) dependencyByWorkspace.set(workspaceId,
-          dependenciesFactory({ env, supabase: persistence?.supabase || null, persistenceRuntime, workspaceId }));
+          dependenciesFactory({ env, supabase: persistence?.supabase || null, persistenceRuntime, workspaceId, scheduledObservations: true }));
         const key = `${text(workspaceId)}:${text(accountId)}`;
         if (!accountById.has(key)) accountById.set(key, Promise.resolve().then(() => dependencyByWorkspace.get(workspaceId).accountLoader(workspaceId, accountId)));
         return accountById.get(key);
@@ -46,7 +46,7 @@ export function createProductionPendingOrderLifecycleRuntime({
       readStatus: async ({ account, lifecycle }) => {
         const deps = dependencyByWorkspace.get(lifecycle.workspaceId);
         return deps.readPendingOrderLifecycleStatus({ workspaceId: lifecycle.workspaceId, account,
-          brokerOrderId: lifecycle.brokerOrderId, symbol: lifecycle.symbol });
+          brokerOrderId: lifecycle.brokerOrderId, symbol: lifecycle.symbol, scheduledObservation: true });
       },
       applySnapshot: (input) => applySnapshot(env, input),
       clock,
