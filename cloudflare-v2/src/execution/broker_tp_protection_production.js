@@ -260,7 +260,7 @@ export function createProductionBrokerTpProtectionRuntime({
         : persistence.listBrokerTpProtectionCandidates({ pageSize: limit, pageSeed, observationDueBefore }),
       loadAccount: async (workspaceId, accountId) => {
         if (!depsByWorkspace.has(workspaceId)) depsByWorkspace.set(workspaceId,
-          (executionDepsFactory || createProductionExecutionDependencies)({ env, supabase, persistenceRuntime, workspaceId }));
+          (executionDepsFactory || createProductionExecutionDependencies)({ env, supabase, persistenceRuntime, workspaceId, scheduledObservations: !maintenance && !online }));
         const key = `${workspaceId}:${accountId}`;
         if (!accountLoadById.has(key)) accountLoadById.set(key,
           Promise.resolve(depsByWorkspace.get(workspaceId).accountLoader(workspaceId, accountId)));
@@ -291,13 +291,13 @@ export function createProductionBrokerTpProtectionRuntime({
         if (typeof workspaceDeps?.readBrokerPositionCloseStatus !== 'function') return null;
         return workspaceDeps.readBrokerPositionCloseStatus({ workspaceId: candidate.workspaceId, account,
           brokerPositionId: candidate.brokerPositionId, symbol: candidate.symbol, side: candidate.side,
-          openedAt: candidate.groupCreatedAt ?? candidate.createdAt, nowMs });
+          openedAt: candidate.groupCreatedAt ?? candidate.createdAt, nowMs, scheduledObservation: !maintenance && !online });
       },
       readPositionStatus: async ({ account, candidate, nowMs }) => {
         const workspaceDeps = depsByWorkspace.get(candidate.workspaceId);
         if (typeof workspaceDeps?.readBrokerPositionStatus !== 'function') return null;
         return workspaceDeps.readBrokerPositionStatus({ workspaceId: candidate.workspaceId, account,
-          brokerPositionId: candidate.brokerPositionId, symbol: candidate.symbol, side: candidate.side, nowMs });
+          brokerPositionId: candidate.brokerPositionId, symbol: candidate.symbol, side: candidate.side, nowMs, scheduledObservation: !maintenance && !online });
       },
       recordManagementEvent,
       applyTargetHit: async ({ candidate, event, sourceEvent }) => {
