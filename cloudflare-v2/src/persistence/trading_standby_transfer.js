@@ -91,9 +91,11 @@ export async function syncD1StandbyBatch({db,postgresDatabase,authorityEpoch,lim
  assertEpoch(authorityEpoch);checkSize(limit);
  const applied=await postgresDatabase.transaction(async query=>{
   await verifyPg(query,authorityEpoch,'d1');await verifyD1(db,authorityEpoch,'d1');
-  const definitions=await loadStandbyDefinitions(query);
   const keys=await d1Rows(db,'SELECT authority_epoch AS authorityEpoch,table_name AS tableName,row_key AS rowKey,change_token AS changeToken FROM trading_standby_dirty_keys k WHERE authority_epoch=? ORDER BY '+orderSql('d1')+' LIMIT ?',[authorityEpoch,limit]);
   if(!keys.length)return [];
+  // Only actual dirty rows require the full transfer schema. Both authority
+  // gates and the target transaction lock still run on every idle cycle.
+  const definitions=await loadStandbyDefinitions(query);
   // One atomic D1 read batch, then set-based PostgreSQL writes/readbacks.
   // The selected token remains the acknowledgement CAS even if a newer
   // source mutation arrives during the transfer.
@@ -134,11 +136,11 @@ export async function syncPostgresStandbyBatch({db,postgresDatabase,authorityEpo
  assertEpoch(authorityEpoch);checkSize(limit);
  return postgresDatabase.transaction(async query=>{
   await verifyPg(query,authorityEpoch,'postgres');await verifyD1(db,authorityEpoch,'postgres');
-  const definitions=await loadStandbyDefinitions(query);
   const keys=(await query('SELECT authority_epoch::integer AS "authorityEpoch",table_name AS "tableName",row_key AS "rowKey",change_token AS "changeToken" FROM trading_storage.standby_dirty_keys k WHERE authority_epoch=$1 ORDER BY '+orderSql('postgres')+' LIMIT $2',[authorityEpoch,limit])).rows;
+  if(!keys.length)return {selected:0,acknowledged:0};
+  const definitions=await loadStandbyDefinitions(query);
   const rows=[];
   for(const k of keys){const spec=dirtyTableSpec(k.tableName);const row=(await query('SELECT '+pgProjection(definitions[k.tableName])+' FROM '+qualified(spec.target)+' WHERE '+quote(spec.key)+'=$1',[k.rowKey])).rows[0]??null;rows.push({...k,row});}
-  if(!rows.length)return {selected:0,acknowledged:0};
   // CHECK violation rolls back the entire atomic batch on a mismatched
   // epoch. The guard is checked in the transaction, not just before it.
   const guard=db.prepare("INSERT INTO trading_standby_apply_guard(id) SELECT CASE WHEN EXISTS(SELECT 1 FROM trading_storage_control WHERE singleton_id=1 AND active_authority='postgres' AND authority_epoch=? AND writes_fenced=1) THEN 1 ELSE 0 END ON CONFLICT(id) DO NOTHING").bind(authorityEpoch);

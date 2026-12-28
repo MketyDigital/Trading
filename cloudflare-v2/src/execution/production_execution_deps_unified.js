@@ -1,3 +1,4 @@
+import { createScheduledConnectorIdentityCache } from "./scheduled_connector_identity_cache.js";
 import { createProductionExecutionDependencies as createLegacyProductionExecutionDependencies } from './production_execution_deps.js';
 import { decryptConnectionCredentials } from '../security/connection_credentials.js';
 import { createSupabaseDeliveryStore } from '../persistence/supabase_delivery_store.js';
@@ -254,6 +255,15 @@ export function createProductionExecutionDependencies(config = {}, overrides = {
   const workspaceId = text(config.workspaceId);
   const tradingEventId = text(config.tradingEventId);
 
+  const freshObservationConnection = async (account) => {
+    const credentials = await loadConnectorCredentials(account, env, decryptCredentialsFn);
+    return loadConnectorIdentity({ account, credentials, fetchFn });
+  };
+  const scheduledConnection = createScheduledConnectorIdentityCache({ load: freshObservationConnection });
+  const observationConnection = (account, input) =>
+    config.scheduledObservations === true && input.scheduledObservation === true
+      ? scheduledConnection(account) : freshObservationConnection(account);
+
   async function loadExposure(account, action) {
     if (typeof exposureLoader === 'function') {
       let exposure;
@@ -410,8 +420,7 @@ export function createProductionExecutionDependencies(config = {}, overrides = {
     const expectedEnvironment = text(account.environment).toLowerCase();
     if (!['demo', 'live'].includes(expectedEnvironment)) return { status: 'UNRESOLVED' };
     const expectedIsLive = expectedEnvironment === 'live';
-    const credentials = await loadConnectorCredentials(account, env, decryptCredentialsFn);
-    const connection = await loadConnectorIdentity({ account, credentials, fetchFn });
+    const connection = await observationConnection(account, input);
     if (connection.identity.isLive !== expectedIsLive) return { status: 'UNRESOLVED' };
     const orderId = text(input.brokerOrderId);
     if (!/^[0-9]+$/.test(orderId)) throw new Error('MT5 broker order id is invalid');
@@ -439,8 +448,7 @@ export function createProductionExecutionDependencies(config = {}, overrides = {
     assertBoundConnectorAccount(account, workspaceId);
     const expectedEnvironment = text(account.environment).toLowerCase();
     if (!['demo', 'live'].includes(expectedEnvironment)) return { status: 'UNRESOLVED' };
-    const credentials = await loadConnectorCredentials(account, env, decryptCredentialsFn);
-    const connection = await loadConnectorIdentity({ account, credentials, fetchFn });
+    const connection = await observationConnection(account, input);
     const positionId = text(input.brokerPositionId);
     if (!/^\d+$/.test(positionId) || connection.identity.isLive !== (expectedEnvironment === 'live')) return { status: 'UNRESOLVED' };
     let response;
@@ -465,8 +473,7 @@ export function createProductionExecutionDependencies(config = {}, overrides = {
     assertBoundConnectorAccount(account, workspaceId);
     const expectedEnvironment = text(account.environment).toLowerCase();
     if (!['demo', 'live'].includes(expectedEnvironment)) return { status: 'UNRESOLVED' };
-    const credentials = await loadConnectorCredentials(account, env, decryptCredentialsFn);
-    const connection = await loadConnectorIdentity({ account, credentials, fetchFn });
+    const connection = await observationConnection(account, input);
     const positionId = text(input.brokerPositionId);
     if (!/^\d+$/.test(positionId) || connection.identity.isLive !== (expectedEnvironment === 'live')) return { status: 'UNRESOLVED' };
     let response;
