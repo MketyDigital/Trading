@@ -13,7 +13,7 @@ export function saasProofDigest({accountId,zoneId,expectedOrigin}){
   return createHash('sha256').update(JSON.stringify([accountId.toLowerCase(),zoneId.toLowerCase(),expectedOrigin.toLowerCase()])).digest('hex');
 }
 
-export async function repositorySaasProof({accountId,zoneName,expectedOrigin,apiToken,alternateToken,fetchFn=fetch,sleep}={}){
+export async function repositorySaasProof({accountId,zoneName,expectedOrigin,apiToken,alternateToken,preferAlternate=false,fetchFn=fetch,sleep}={}){
   const candidates=[...new Set([apiToken,alternateToken].filter(Boolean))];
   if(!candidates.length||!accountId)return {verified:false,reason:'credentials_unavailable'};
   if(!idPattern.test(accountId)||!zoneName||!expectedOrigin)throw Error('Invalid repository SaaS proof configuration');
@@ -38,8 +38,12 @@ export async function repositorySaasProof({accountId,zoneName,expectedOrigin,api
   }
   if(!zoneId)return {verified:false,reason:'zone_access_unavailable'};
   try{
-    const result=await verifyWithConfiguredCredentials({zoneId,expectedOrigin,apiToken:candidates[0],alternateToken:candidates[1],fetchFn,...(sleep?{sleep}:{})});
-    return {verified:true,digest:saasProofDigest({accountId,zoneId,expectedOrigin}),credential:result.credential};
+    // Resolve zone identity with the normal credential, but honor explicit
+    // selection of the VPC credential for this read-only SaaS endpoint.
+    const reverse=preferAlternate&&candidates.length===2;
+    const result=await verifyWithConfiguredCredentials({zoneId,expectedOrigin,apiToken:candidates[reverse?1:0],alternateToken:candidates[reverse?0:1],fetchFn,...(sleep?{sleep}:{})});
+    const credential=reverse?(result.credential==='primary'?'alternate':'primary'):result.credential;
+    return {verified:true,digest:saasProofDigest({accountId,zoneId,expectedOrigin}),credential};
   }catch(error){
     if(denied(error))return {verified:false,reason:'fallback_access_denied'};
     throw error;
@@ -53,7 +57,8 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
       if(process.env.REPOSITORY_SAAS_PROOF!==expected)throw Error('Repository SaaS proof does not match deployment account, zone and origin');
       console.log('Verified repository SaaS proof matches the production target.');
     }else{
-      const proof=await repositorySaasProof({accountId:process.env.CLOUDFLARE_ACCOUNT_ID,zoneName:process.env.TRADING_SAAS_ZONE,expectedOrigin:process.env.TRADING_SAAS_FALLBACK_ORIGIN,apiToken:process.env.CLOUDFLARE_API_TOKEN,alternateToken:process.env.CLOUDFLARE_SAAS_ALTERNATE_TOKEN});
+      console.log(process.env.CLOUDFLARE_SAAS_ALTERNATE_TOKEN?'SaaS read preference: configured VPC credential':'SaaS read preference: normal credential (VPC credential unavailable)');
+      const proof=await repositorySaasProof({accountId:process.env.CLOUDFLARE_ACCOUNT_ID,zoneName:process.env.TRADING_SAAS_ZONE,expectedOrigin:process.env.TRADING_SAAS_FALLBACK_ORIGIN,apiToken:process.env.CLOUDFLARE_API_TOKEN,alternateToken:process.env.CLOUDFLARE_SAAS_ALTERNATE_TOKEN,preferAlternate:true});
       if(proof.verified){
         appendFileSync(process.env.GITHUB_OUTPUT,'digest='+proof.digest+'\n');
         console.log('Repository-scoped SaaS fallback active; credential source: '+proof.credential);
