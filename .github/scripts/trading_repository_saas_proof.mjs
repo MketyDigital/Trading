@@ -14,7 +14,7 @@ export function saasProofDigest({accountId,zoneId,expectedOrigin}){
 }
 
 export async function repositorySaasProof({accountId,zoneName,expectedOrigin,apiToken,alternateToken,preferAlternate=false,fetchFn=fetch,sleep}={}){
-  const candidates=[...new Set([apiToken,alternateToken].filter(Boolean))];
+  const candidates=[...new Set([apiToken,alternateToken].map(t=>String(t??'').trim()).filter(Boolean))];
   if(!candidates.length||!accountId)return {verified:false,reason:'credentials_unavailable'};
   if(!idPattern.test(accountId)||!zoneName||!expectedOrigin)throw Error('Invalid repository SaaS proof configuration');
   const url=new URL('https://api.cloudflare.com/client/v4/zones');
@@ -41,7 +41,7 @@ export async function repositorySaasProof({accountId,zoneName,expectedOrigin,api
     // Resolve zone identity with the normal credential, but honor explicit
     // selection of the VPC credential for this read-only SaaS endpoint.
     const reverse=preferAlternate&&candidates.length===2;
-    const result=await verifyWithConfiguredCredentials({zoneId,expectedOrigin,apiToken:candidates[reverse?1:0],alternateToken:candidates[reverse?0:1],fetchFn,...(sleep?{sleep}:{})});
+    const result=await verifyWithConfiguredCredentials({zoneId,expectedOrigin,apiToken:candidates[reverse?1:0],alternateToken:candidates[reverse?0:1],allowTransportFallback:true,fetchFn,...(sleep?{sleep}:{})});
     const credential=reverse?(result.credential==='primary'?'alternate':'primary'):result.credential;
     return {verified:true,digest:saasProofDigest({accountId,zoneId,expectedOrigin}),credential};
   }catch(error){
