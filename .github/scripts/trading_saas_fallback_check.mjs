@@ -15,7 +15,16 @@ export async function verifyTradingSaasFallback({
       response=await fetchFn('https://api.cloudflare.com/client/v4/zones/'+zoneId+'/custom_hostnames/fallback_origin',{
         method:'GET',redirect:'error',headers:{Authorization:'Bearer '+apiToken,Accept:'application/json'},signal:AbortSignal.timeout(10000),
       });
-    }catch{throw Error('Cloudflare SaaS fallback verification request failed');}
+    }catch(cause){
+      // Do not log exception messages or headers: malformed secrets may be
+      // included in them. Only known transport codes are safe diagnostics.
+      const code=cause?.cause?.code??cause?.code;
+      const safeCodes=['ENOTFOUND','EAI_AGAIN','ECONNRESET','ECONNREFUSED','ETIMEDOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_SOCKET','ERR_INVALID_CHAR'];
+      const category=safeCodes.includes(code)?code:cause?.name==='TimeoutError'?'timeout':'request_error';
+      const error=Error('Cloudflare SaaS fallback verification request failed ('+category+')');
+      error.transportFailure=true;
+      throw error;
+    }
     if(!response.ok){
       const error=Error('Cloudflare SaaS fallback verification HTTP '+response.status+'; check zone SSL and Certificates read permission and provision missing infrastructure separately');
       error.httpStatus=response.status;
@@ -32,18 +41,21 @@ export async function verifyTradingSaasFallback({
   throw Error('Cloudflare SaaS fallback not active within verification budget');
 }
 // Both credentials are existing, explicitly configured secrets. An alternative
-// is tried only for authorization denial, never to override a negative proof.
-export async function verifyWithConfiguredCredentials({apiToken,alternateToken,...options}={}){
+// is tried for authorization denial (or explicitly enabled transport failure),
+// never to override a negative proof.
+export async function verifyWithConfiguredCredentials({apiToken,alternateToken,allowTransportFallback=false,...options}={}){
+  apiToken=String(apiToken??'').trim();alternateToken=String(alternateToken??'').trim();
+  if(!apiToken&&alternateToken)return {...await verifyTradingSaasFallback({...options,apiToken:alternateToken}),credential:'alternate'};
   try{
     return {...await verifyTradingSaasFallback({...options,apiToken}),credential:'primary'};
   }catch(error){
-    if(![401,403].includes(error?.httpStatus)||!alternateToken||alternateToken===apiToken)throw error;
+    if(!([401,403].includes(error?.httpStatus)||(allowTransportFallback&&error?.transportFailure===true))||!alternateToken||alternateToken===apiToken)throw error;
     return {...await verifyTradingSaasFallback({...options,apiToken:alternateToken}),credential:'alternate'};
   }
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   try{
-    const proof=await verifyWithConfiguredCredentials({zoneId:process.env.CLOUDFLARE_ZONE_ID,apiToken:process.env.CLOUDFLARE_API_TOKEN,alternateToken:process.env.CLOUDFLARE_SAAS_ALTERNATE_TOKEN,expectedOrigin:process.env.TRADING_SAAS_FALLBACK_ORIGIN});
+    const proof=await verifyWithConfiguredCredentials({zoneId:process.env.CLOUDFLARE_ZONE_ID,apiToken:process.env.CLOUDFLARE_API_TOKEN,alternateToken:process.env.CLOUDFLARE_SAAS_ALTERNATE_TOKEN,expectedOrigin:process.env.TRADING_SAAS_FALLBACK_ORIGIN,allowTransportFallback:true});
     console.log('Cloudflare for SaaS fallback is active and unchanged; credential source: '+proof.credential);
   }catch(error){console.error(error instanceof Error?error.message:'SaaS fallback verification failed');process.exitCode=1;}
 }
