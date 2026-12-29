@@ -64,12 +64,31 @@ test('explicit VPC preference uses the alternate credential first for the SaaS e
  assert.equal(result.credential,'alternate');
  assert.deepEqual(calls.map(c=>c.authorization),['Bearer primary-test','Bearer alternate-test']);
 });
-test('preferred VPC credential may fall back only after explicit authorization denial',async()=>{
+test('preferred VPC credential can fall back on denial or transport failure but requires a positive proof',async()=>{
  const {calls,fetchFn}=fixture([[200,found],[403,{success:false}],[200,active]]);
  const result=await repositorySaasProof({...base,preferAlternate:true,fetchFn});
  assert.equal(result.credential,'primary');
  assert.deepEqual(calls.map(c=>c.authorization),['Bearer primary-test','Bearer alternate-test','Bearer primary-test']);
  const recorded=[];
  await assert.rejects(repositorySaasProof({...base,preferAlternate:true,fetchFn:async(url,options)=>{recorded.push(options.headers.Authorization);if(recorded.length===1)return Response.json(found);throw Error('network');}}),/request failed/);
- assert.deepEqual(recorded,['Bearer primary-test','Bearer alternate-test']);
+ assert.deepEqual(recorded,['Bearer primary-test','Bearer alternate-test','Bearer primary-test']);
+});
+
+test('VPC transport failure can recover using a successful normal credential read',async()=>{
+ const recorded=[];
+ const fetchFn=async(url,options)=>{
+  recorded.push(options.headers.Authorization);
+  if(recorded.length===1)return Response.json(found);
+  if(recorded.length===2)throw Error('network');
+  return Response.json(active);
+ };
+ const result=await repositorySaasProof({...base,preferAlternate:true,fetchFn});
+ assert.equal(result.verified,true);assert.equal(result.credential,'primary');
+ assert.deepEqual(recorded,['Bearer primary-test','Bearer alternate-test','Bearer primary-test']);
+});
+test('credential whitespace is normalized without exposing secret values',async()=>{
+ const {calls,fetchFn}=fixture([[200,found],[200,active]]);
+ const result=await repositorySaasProof({...base,apiToken:' primary-test\n',alternateToken:' alternate-test\r\n',preferAlternate:true,fetchFn});
+ assert.equal(result.credential,'alternate');
+ assert.deepEqual(calls.map(c=>c.authorization),['Bearer primary-test','Bearer alternate-test']);
 });
