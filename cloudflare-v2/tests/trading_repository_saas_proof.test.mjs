@@ -55,3 +55,21 @@ test('deployment retains staging environment and requires a matching proof or di
  assert.match(deploy,/trading_repository_saas_proof\.mjs match/);
  assert.match(deploy,/trading_saas_fallback_check\.mjs/);
 });
+
+
+test('explicit VPC preference uses the alternate credential first for the SaaS endpoint while retaining ordinary zone lookup',async()=>{
+ const {calls,fetchFn}=fixture([[200,found],[200,active]]);
+ const result=await repositorySaasProof({...base,preferAlternate:true,fetchFn});
+ assert.equal(result.verified,true);
+ assert.equal(result.credential,'alternate');
+ assert.deepEqual(calls.map(c=>c.authorization),['Bearer primary-test','Bearer alternate-test']);
+});
+test('preferred VPC credential may fall back only after explicit authorization denial',async()=>{
+ const {calls,fetchFn}=fixture([[200,found],[403,{success:false}],[200,active]]);
+ const result=await repositorySaasProof({...base,preferAlternate:true,fetchFn});
+ assert.equal(result.credential,'primary');
+ assert.deepEqual(calls.map(c=>c.authorization),['Bearer primary-test','Bearer alternate-test','Bearer primary-test']);
+ const recorded=[];
+ await assert.rejects(repositorySaasProof({...base,preferAlternate:true,fetchFn:async(url,options)=>{recorded.push(options.headers.Authorization);if(recorded.length===1)return Response.json(found);throw Error('network');}}),/request failed/);
+ assert.deepEqual(recorded,['Bearer primary-test','Bearer alternate-test']);
+});
